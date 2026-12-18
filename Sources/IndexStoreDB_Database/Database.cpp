@@ -23,6 +23,8 @@
 #include <IndexStoreDB_LLVMSupport/llvm_Support_FileSystem.h>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_Mutex.h>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_Path.h>
+#include <IndexStoreDB_LLVMSupport/llvm_Support_Process.h>
+#include <limits>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_raw_ostream.h>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_WindowsError.h>
 #if defined(_WIN32)
@@ -75,7 +77,7 @@ extern "C" int indexstoredb_test_cursor_result(MDB_cursor *cursor, MDB_cursor_op
 }
 #endif
 
-const unsigned Database::DATABASE_FORMAT_VERSION = 13;
+const unsigned Database::DATABASE_FORMAT_VERSION = 15;
 
 static const char *DeadProcessDBSuffix = "-dead";
 
@@ -165,7 +167,11 @@ Database::Implementation::~Implementation() {
 }
 
 std::shared_ptr<Database::Implementation>
-Database::Implementation::create(StringRef path, bool readonly, Optional<size_t> initialDBSize, std::string &error) {
+Database::Implementation::create(StringRef path, bool readonly, Optional<size_t> initialDBSize, std::string &error, Optional<size_t> maximumDBSize) {
+  if (maximumDBSize && (*maximumDBSize < 2 * uint64_t(llvm::sys::Process::getPageSize()) || *maximumDBSize % llvm::sys::Process::getPageSize() != 0)) {
+    error = WorkLimitError;
+    return nullptr;
+  }
   SmallString<10> versionStr;
   llvm::raw_svector_ostream(versionStr) << 'v' << Database::DATABASE_FORMAT_VERSION;
   SmallString<128> versionPath = path;
@@ -230,18 +236,34 @@ retry:
     db->SavedPath = savedPathBuf.str();
     db->UniquePath = uniqueDirPath.str();
     db->DBEnv = lmdb::env::create();
-    db->DBEnv.set_max_dbs(14);
+    db->DBEnv.set_max_dbs(15);
 
     uint64_t dbFileSize = 0;
     if (existingDB) {
       if (std::error_code ec = llvm::sys::fs::file_size(dbPath + "/data.mdb", dbFileSize)) {
         LOG_WARN_FUNC("failed reading database file size " << dbPath << "/data.mdb: " << ec.message());
+        if (maximumDBSize) {
+          error = ec.message();
+          return nullptr;
+        }
       }
     }
     // Start with 64MB.
     uint64_t initialSize = initialDBSize.getValueOr(64ULL*1024ULL*1024ULL);
 
-    db->MapSize = std::max(dbFileSize, initialSize);
+    if (maximumDBSize && !initialDBSize)
+      initialSize = std::min(initialSize, uint64_t(*maximumDBSize));
+    uint64_t required = std::max(dbFileSize, initialSize);
+    uint64_t pageSize = llvm::sys::Process::getPageSize();
+    if (maximumDBSize) required = std::max(required, 2 * pageSize);
+    if (maximumDBSize && (required > *maximumDBSize || required > std::numeric_limits<mdb_size_t>::max() ||
+                          required > std::numeric_limits<uint64_t>::max() - (pageSize - 1) ||
+                          ((required + pageSize - 1) / pageSize) * pageSize > *maximumDBSize)) {
+      error = WorkLimitError;
+      return nullptr;
+    }
+    db->MaximumMapSize = maximumDBSize;
+    db->MapSize = maximumDBSize ? ((required + pageSize - 1) / pageSize) * pageSize : required;
     db->DBEnv.set_mapsize(db->MapSize);
 
     unsigned openflags = MDB_NOMEMINIT|MDB_WRITEMAP|MDB_NOSYNC;
@@ -253,30 +275,46 @@ retry:
     unsigned txnflags = lmdb::txn::default_flags;
     if (readonly)
       txnflags |= MDB_RDONLY;
-    auto txn = lmdb::txn::begin(db->DBEnv, /*parent=*/nullptr, txnflags);
-    db->DBISymbolProvidersByUSR = lmdb::dbi::open(txn, "usrs", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_CREATE);
-    db->DBISymbolProvidersByUSR.set_dupsort(txn, providersForUSR_compare);
-    db->DBISymbolProviderNameByCode = lmdb::dbi::open(txn, "providers", MDB_INTEGERKEY|MDB_CREATE);
-    db->DBISymbolProvidersWithTestSymbols = lmdb::dbi::open(txn, "providers-with-test-symbols", MDB_INTEGERKEY|MDB_CREATE);
-    db->DBIUSRsBySymbolName = lmdb::dbi::open(txn, "symbol-names", MDB_DUPSORT|MDB_DUPFIXED|MDB_INTEGERDUP|MDB_CREATE);
-    db->DBIUSRsByGlobalSymbolKind = lmdb::dbi::open(txn, "symbol-kinds", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_INTEGERDUP|MDB_CREATE);
-    db->DBIDirNameByCode = lmdb::dbi::open(txn, "directories", MDB_INTEGERKEY|MDB_CREATE);
-    db->DBIFilenameByCode = lmdb::dbi::open(txn, "filenames", MDB_INTEGERKEY|MDB_CREATE);
-    db->DBIFilePathCodesByDir = lmdb::dbi::open(txn, "filepaths-by-directory", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_INTEGERDUP|MDB_CREATE);
-    db->DBITimestampedFilesByProvider = lmdb::dbi::open(txn, "provider-files", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_CREATE);
-    db->DBITimestampedFilesByProvider.set_dupsort(txn, filesForProvider_compare);
-    db->DBIUnitInfoByCode = lmdb::dbi::open(txn, "unit-info", MDB_INTEGERKEY|MDB_CREATE);
-    db->DBIUnitByFileDependency = lmdb::dbi::open(txn, "unit-by-file", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_INTEGERDUP|MDB_CREATE);
-    db->DBIUnitByUnitDependency = lmdb::dbi::open(txn, "unit-by-unit", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_INTEGERDUP|MDB_CREATE);
-    db->DBITargetNameByCode = lmdb::dbi::open(txn, "target-names", MDB_INTEGERKEY|MDB_CREATE);
-    db->DBIModuleNameByCode = lmdb::dbi::open(txn, "module-names", MDB_INTEGERKEY|MDB_CREATE);
-    txn.commit();
+    while (true) {
+      try {
+        auto txn = lmdb::txn::begin(db->DBEnv, /*parent=*/nullptr, txnflags);
+        db->DBISymbolProvidersByUSR = lmdb::dbi::open(txn, "usrs", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_CREATE);
+        db->DBISymbolProvidersByUSR.set_dupsort(txn, providersForUSR_compare);
+        db->DBISymbolProviderNameByCode = lmdb::dbi::open(txn, "providers", MDB_INTEGERKEY|MDB_CREATE);
+        db->DBISymbolProvidersWithTestSymbols = lmdb::dbi::open(txn, "providers-with-test-symbols", MDB_INTEGERKEY|MDB_CREATE);
+        db->DBIUSRsBySymbolName = lmdb::dbi::open(txn, "symbol-names", MDB_DUPSORT|MDB_DUPFIXED|MDB_INTEGERDUP|MDB_CREATE);
+        db->DBIUSRsByGlobalSymbolKind = lmdb::dbi::open(txn, "symbol-kinds", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_INTEGERDUP|MDB_CREATE);
+        db->DBIDirNameByCode = lmdb::dbi::open(txn, "directories", MDB_INTEGERKEY|MDB_CREATE);
+        db->DBIFilenameByCode = lmdb::dbi::open(txn, "filenames", MDB_INTEGERKEY|MDB_CREATE);
+        db->DBIFilePathCodesByDir = lmdb::dbi::open(txn, "filepaths-by-directory", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_INTEGERDUP|MDB_CREATE);
+        db->DBITimestampedFilesByProvider = lmdb::dbi::open(txn, "provider-files", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_CREATE);
+        db->DBITimestampedFilesByProvider.set_dupsort(txn, filesForProvider_compare);
+        db->DBIUnitInfoByCode = lmdb::dbi::open(txn, "unit-info", MDB_INTEGERKEY|MDB_CREATE);
+        db->DBIUnitByFileDependency = lmdb::dbi::open(txn, "unit-by-file", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_INTEGERDUP|MDB_CREATE);
+        db->DBIUnitByUnitDependency = lmdb::dbi::open(txn, "unit-by-unit", MDB_INTEGERKEY|MDB_DUPSORT|MDB_DUPFIXED|MDB_INTEGERDUP|MDB_CREATE);
+        db->DBITargetNameByCode = lmdb::dbi::open(txn, "target-names", MDB_INTEGERKEY|MDB_CREATE);
+        db->DBIModuleNameByCode = lmdb::dbi::open(txn, "module-names", MDB_INTEGERKEY|MDB_CREATE);
+        db->DBIRawPathByCode = lmdb::dbi::open(txn, "raw-paths", MDB_INTEGERKEY|MDB_CREATE);
+        txn.commit();
+        break;
+      } catch (const lmdb::error &err) {
+        if (!maximumDBSize || err.code() != MDB_MAP_FULL) throw;
+        db->increaseMapSize();
+      }
+    }
 
     db->cleanupDiscardedDBs();
 
     return db;
 
+  } catch (const WorkLimitExceeded &) {
+    error = WorkLimitError;
+    return nullptr;
   } catch (lmdb::error err) {
+    if (maximumDBSize && err.code() == MDB_MAP_FULL) {
+      error = WorkLimitError;
+      return nullptr;
+    }
     if (existingDB) {
       // If opening an existing database fails, create a new database. This
       // prevents a corrupted database from preventing all progress.
@@ -302,7 +340,7 @@ retry:
   }
 }
 
-UnitInfo Database::Implementation::getUnitInfo(IDCode unitCode, lmdb::txn &Txn) {
+UnitInfo Database::Implementation::getUnitInfo(IDCode unitCode, lmdb::txn &Txn, function_ref<bool(StringRef)> check) {
   lmdb::val key{&unitCode, sizeof(unitCode)};
   lmdb::val value{};
   bool found = getDBIUnitInfoByCode().get(Txn, key, value);
@@ -340,6 +378,7 @@ UnitInfo Database::Implementation::getUnitInfo(IDCode unitCode, lmdb::txn &Txn) 
   providerDepends = llvm::makeArrayRef((UnitInfo::Provider*)ptr, infoData.ProviderDependSize);
   ptr += sizeof(UnitInfo::Provider)*providerDepends.size();
   unitName = StringRef(ptr, infoData.NameLength);
+  if (check && !check(unitName)) throw std::runtime_error("unit name rejected");
   if (unitName.empty() || makeIDCodeFromString(unitName) != unitCode ||
       (infoData.SymProviderKind != unsigned(SymbolProviderKind::Clang) &&
        infoData.SymProviderKind != unsigned(SymbolProviderKind::Swift)))
@@ -350,7 +389,7 @@ UnitInfo Database::Implementation::getUnitInfo(IDCode unitCode, lmdb::txn &Txn) 
     infoData.OutFileCode, infoData.MainFileCode, infoData.SysrootCode, infoData.TargetCode,
     infoData.HasMainFile, infoData.HasSysroot, infoData.IsSystem, infoData.HasTestSymbols,
     SymbolProviderKind(infoData.SymProviderKind),
-    fileDepends, unitDepends, providerDepends };
+    fileDepends, unitDepends, providerDepends, infoData.WorkingDirectoryCode, infoData.RawMainFileCode };
 }
 
 void Database::Implementation::enterReadTransaction() {
@@ -366,13 +405,21 @@ void Database::Implementation::exitReadTransaction() {
 
 void Database::Implementation::increaseMapSize() {
   // Prevent new read transactions from starting.
+  __block bool refused = false;
   dispatch_barrier_sync(TxnSyncQueue, ^{
     // Wait until all pending read transactions are finished.
     dispatch_group_wait(ReadTxnGroup, DISPATCH_TIME_FOREVER);
-    // Double the map size;
-    MapSize *= 2;
-    DBEnv.set_mapsize(MapSize);
+    // Refuse the next growth before changing the native map size.
+    if (MapSize > std::numeric_limits<mdb_size_t>::max() / 2 ||
+        (MaximumMapSize && MapSize > *MaximumMapSize / 2)) {
+      refused = true;
+      return;
+    }
+    auto next = MapSize * 2;
+    DBEnv.set_mapsize(next);
+    MapSize = next;
   });
+  if (refused) throw WorkLimitExceeded();
   LOG_INFO_FUNC(High, "increased lmdb map size to: " << MapSize);
 }
 
@@ -475,6 +522,7 @@ void Database::Implementation::printStats(raw_ostream &OS) {
   printDBStats(DBIUnitByUnitDependency, "UnitByUnitDependency");
   printDBStats(DBITargetNameByCode, "TargetNameByCode");
   printDBStats(DBIModuleNameByCode, "ModuleNameByCode");
+  printDBStats(DBIRawPathByCode, "RawPathByCode");
 }
 
 // LMDB prohibits opening an LMDB database twice in the same process at the same time.
@@ -483,7 +531,7 @@ void Database::Implementation::printStats(raw_ostream &OS) {
 // racing issues where a new index client opens the same database before another client
 // had the chance to close it.
 static std::shared_ptr<Database::Implementation>
-getLMDBDatabaseRefForPath(StringRef dbPath, bool readonly, Optional<size_t> initialDBSize, std::string &error) {
+getLMDBDatabaseRefForPath(StringRef dbPath, bool readonly, Optional<size_t> initialDBSize, std::string &error, Optional<size_t> maximumDBSize) {
   static llvm::sys::Mutex processDatabasesMtx;
   static llvm::StringMap<std::weak_ptr<Database::Implementation>> databasesByPath;
 
@@ -493,17 +541,21 @@ getLMDBDatabaseRefForPath(StringRef dbPath, bool readonly, Optional<size_t> init
   llvm::sys::ScopedLock L(processDatabasesMtx);
   std::weak_ptr<Database::Implementation> &dbWeakRef = databasesByPath[dbPath];
   if (auto dbRef = dbWeakRef.lock()) {
+    if (!dbRef->hasMaximumMapSize(maximumDBSize)) {
+      error = WorkLimitError;
+      return nullptr;
+    }
     return dbRef;
   }
-  auto dbRef = Database::Implementation::create(dbPath, readonly, initialDBSize, error);
+  auto dbRef = Database::Implementation::create(dbPath, readonly, initialDBSize, error, maximumDBSize);
   if (!dbRef)
     return nullptr;
   dbWeakRef = dbRef;
   return dbRef;
 }
 
-DatabaseRef Database::create(StringRef dbPath, bool readonly, Optional<size_t> initialDBSize, std::string &error) {
-  auto impl = getLMDBDatabaseRefForPath(dbPath, readonly, initialDBSize, error);
+DatabaseRef Database::create(StringRef dbPath, bool readonly, Optional<size_t> initialDBSize, std::string &error, Optional<size_t> maximumDBSize) {
+  auto impl = getLMDBDatabaseRefForPath(dbPath, readonly, initialDBSize, error, maximumDBSize);
   if (!impl)
     return nullptr;
 
@@ -513,6 +565,8 @@ DatabaseRef Database::create(StringRef dbPath, bool readonly, Optional<size_t> i
 }
 
 Database::~Database() {}
+
+bool Database::hasMapLimit() const { return Impl->hasMapLimit(); }
 
 void Database::increaseMapSize() {
   return Impl->increaseMapSize();

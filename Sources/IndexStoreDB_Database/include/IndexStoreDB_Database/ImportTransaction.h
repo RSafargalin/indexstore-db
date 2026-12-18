@@ -63,6 +63,8 @@ class INDEXSTOREDB_EXPORT UnitDataImport {
   Optional<bool> HasTestSymbols;
   Optional<SymbolProviderKind> SymProviderKind;
   std::string Target;
+  std::string WorkingDirectory;
+  std::string RawMainFile;
 
   IDCode UnitCode;
   bool IsMissing;
@@ -74,6 +76,7 @@ class INDEXSTOREDB_EXPORT UnitDataImport {
   std::unordered_set<IDCode> PrevCombinedFileDepends; // Combines record and non-record file dependencies.
   std::unordered_set<IDCode> PrevUnitDepends;
   std::unordered_set<UnitInfo::Provider> PrevProviderDepends;
+  std::unordered_set<UnitInfo::Provider> VerifiedProviderDepends;
 
   std::vector<IDCode> FileDepends;
   std::vector<IDCode> UnitDepends;
@@ -101,6 +104,7 @@ public:
   }
 
   void setMainFile(CanonicalFilePathRef mainFile);
+  void setRawUnitPaths(StringRef workingDirectory, StringRef mainFile);
   void setOutFileIdentifier(StringRef outFileIdentifier);
   void setSysroot(CanonicalFilePathRef sysroot);
   void setIsSystemUnit(bool isSystem);
@@ -110,7 +114,7 @@ public:
   IDCode addFileDependency(CanonicalFilePathRef filePathDep);
   IDCode addUnitDependency(StringRef unitNameDep);
   /// \returns the provider code.
-  IDCode addProviderDependency(StringRef providerName, CanonicalFilePathRef filePathDep, StringRef moduleName, bool isSystem, bool *isNewProvider = nullptr);
+  IDCode addProviderDependency(StringRef providerName, CanonicalFilePathRef filePathDep, StringRef moduleName, bool isSystem, bool *isNewProvider = nullptr, StringRef rawPath = {}, Optional<StringRef> rawModule = None);
 
   void commit();
 };

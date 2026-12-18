@@ -39,8 +39,10 @@ class Database::Implementation {
   lmdb::dbi DBIUnitByUnitDependency{0};
   lmdb::dbi DBITargetNameByCode{0};
   lmdb::dbi DBIModuleNameByCode{0};
+  lmdb::dbi DBIRawPathByCode{0};
   size_t MaxKeySize;
   mdb_size_t MapSize;
+  Optional<size_t> MaximumMapSize;
 
   dispatch_group_t ReadTxnGroup;
   dispatch_queue_t TxnSyncQueue;
@@ -51,7 +53,7 @@ class Database::Implementation {
   std::string UniquePath;
 
 public:
-  static std::shared_ptr<Implementation> create(StringRef dbPath, bool readonly, Optional<size_t> initialDBSize, std::string &error);
+  static std::shared_ptr<Implementation> create(StringRef dbPath, bool readonly, Optional<size_t> initialDBSize, std::string &error, Optional<size_t> maximumDBSize);
 
   Implementation();
   ~Implementation();
@@ -71,10 +73,13 @@ public:
   lmdb::dbi &getDBIUnitByUnitDependency() { return DBIUnitByUnitDependency; }
   lmdb::dbi &getDBITargetNameByCode() { return DBITargetNameByCode; }
   lmdb::dbi &getDBIModuleNameByCode() { return DBIModuleNameByCode; }
+  lmdb::dbi &getDBIRawPathByCode() { return DBIRawPathByCode; }
   size_t getMaxKeySize() const { return MaxKeySize; }
+  bool hasMapLimit() const { return MaximumMapSize.hasValue(); }
+  bool hasMaximumMapSize(Optional<size_t> requested) const { return MaximumMapSize == requested; }
 
   /// UnitInfo.UnitName will be empty if \c unit was not found. UnitInfo.UnitCode is always filled out.
-  UnitInfo getUnitInfo(IDCode unitCode, lmdb::txn &Txn);
+  UnitInfo getUnitInfo(IDCode unitCode, lmdb::txn &Txn, function_ref<bool(StringRef)> check = nullptr);
 
   void enterReadTransaction();
   void exitReadTransaction();
@@ -121,6 +126,10 @@ struct UnitInfoData {
   struct Provider {
     IDCode ProviderCode;
     IDCode FileCode;
+    IDCode RawPathCode;
+    IDCode ModuleCode;
+    IDCode RawModuleCode;
+    uint64_t IsSystem;
   };
 
   struct Include {
@@ -133,6 +142,8 @@ struct UnitInfoData {
   IDCode OutFileCode;
   IDCode SysrootCode;
   IDCode TargetCode;
+  IDCode WorkingDirectoryCode;
+  IDCode RawMainFileCode;
   int64_t NanoTime;
   uint16_t NameLength;
   uint8_t SymProviderKind;

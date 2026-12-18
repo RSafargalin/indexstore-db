@@ -75,7 +75,8 @@ public:
                                                        StringRef Name,
                                                        SymbolInfo Info,
                                                        SymbolRoleSet Roles,
-                                                       SymbolRoleSet RelatedRoles)> Receiver) override;
+                                                       SymbolRoleSet RelatedRoles)> Receiver,
+                                     function_ref<bool(StringRef)> check = nullptr) override;
 
   virtual bool foreachSymbolOccurrence(function_ref<bool(SymbolOccurrenceRef Occur)> Receiver) override;
 

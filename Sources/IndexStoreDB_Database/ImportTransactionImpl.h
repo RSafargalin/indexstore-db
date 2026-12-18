@@ -40,6 +40,7 @@ public:
   IDCode addUnitFileIdentifier(StringRef unitFile);
   IDCode addTargetName(StringRef target);
   IDCode addModuleName(StringRef moduleName);
+  IDCode addRawPath(StringRef path);
   /// If file is already associated, its timestamp is updated if \c modTime is more recent.
   void addFileAssociationForProvider(IDCode provider, IDCode file, IDCode unit, llvm::sys::TimePoint<> modTime, IDCode module, bool isSystem);
   /// \returns true if there is no remaining file reference, false otherwise.

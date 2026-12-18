@@ -46,7 +46,8 @@ public:
                                                        StringRef Name,
                                                        SymbolInfo Info,
                                                        SymbolRoleSet Roles,
-                                                       SymbolRoleSet RelatedRoles)> Receiver) = 0;
+                                                       SymbolRoleSet RelatedRoles)> Receiver,
+                                     function_ref<bool(StringRef)> check = nullptr) = 0;
 
   virtual bool foreachSymbolOccurrence(function_ref<bool(SymbolOccurrenceRef Occur)> Receiver) = 0;
 

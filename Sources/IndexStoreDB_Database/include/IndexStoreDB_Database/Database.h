@@ -15,20 +15,30 @@
 
 #include <IndexStoreDB_Database/IDCode.h>
 #include <IndexStoreDB_Support/LLVM.h>
+#include <IndexStoreDB_LLVMSupport/llvm_ADT_Optional.h>
 #include <IndexStoreDB_Support/Visibility.h>
 #include <memory>
 #include <string>
+#include <stdexcept>
 
 namespace IndexStoreDB {
 namespace db {
   class Database;
   typedef std::shared_ptr<Database> DatabaseRef;
 
+constexpr const char *WorkLimitError = "index store work limit exceeded";
+class WorkLimitExceeded : public std::runtime_error {
+public:
+  WorkLimitExceeded() : std::runtime_error(WorkLimitError) {}
+};
+
 class INDEXSTOREDB_EXPORT Database {
 public:
-  static DatabaseRef create(StringRef dbPath, bool readonly, Optional<size_t> initialDBSize, std::string &error);
+  static DatabaseRef create(StringRef dbPath, bool readonly, Optional<size_t> initialDBSize, std::string &error,
+                            Optional<size_t> maximumDBSize = None);
   ~Database();
 
+  bool hasMapLimit() const;
   void increaseMapSize();
 
   void printStats(raw_ostream &OS);

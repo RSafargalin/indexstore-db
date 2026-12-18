@@ -47,6 +47,7 @@ public:
   StringRef getProviderName(IDCode provider);
   StringRef getTargetName(IDCode target);
   StringRef getModuleName(IDCode moduleName);
+  StringRef getRawPath(IDCode rawPath, function_ref<bool(StringRef)> check = nullptr);
   bool getProviderFileReferences(IDCode provider,
                                  llvm::function_ref<bool(TimestampedPath path)> receiver);
   /// `unitFilter` returns `true` if the unit should be included, `false` if it should be ignored.
@@ -93,9 +94,14 @@ public:
   IDCode getUnitPathCode(StringRef filePath);
 
   /// UnitInfo.UnitName will be empty if \c unit was not found. UnitInfo.UnitCode is always filled out.
-  UnitInfo getUnitInfo(IDCode unitCode);
+  UnitInfo getUnitInfo(IDCode unitCode, function_ref<bool(StringRef)> check = nullptr);
   /// UnitInfo.UnitName will be empty if \c unit was not found. UnitInfo.UnitCode is always filled out.
   UnitInfo getUnitInfo(StringRef unitName);
+  bool foreachUnitContainingFileChecked(IDCode filePathCode, function_ref<bool()> visit,
+                                       function_ref<bool(IDCode)> receiver);
+  bool matchesFilePath(IDCode filePathCode, StringRef expected, function_ref<bool(StringRef)> check);
+  bool hasProviderFileAssociation(IDCode provider, IDCode file, IDCode unit, llvm::sys::TimePoint<> modTime,
+                                  IDCode module, bool isSystem);
   bool foreachUnitContainingFile(IDCode filePathCode,
                                  llvm::function_ref<bool(ArrayRef<IDCode> unitCodes)> receiver);
   bool foreachUnitContainingUnit(IDCode unitCode,

@@ -131,6 +131,7 @@ class IndexSystemImpl {
   std::unique_ptr<IndexDatastore> IndexStore;
 
 public:
+  Optional<ImportBudget> remainingImportBudget() const { return SymIndex->remainingImportBudget(); }
   bool init(StringRef StorePath,
             StringRef dbasePath,
             std::shared_ptr<IndexStoreLibraryProvider> storeLibProvider,
@@ -166,6 +167,11 @@ public:
 
   bool foreachSymbolInFilePath(StringRef filePath,
                                function_ref<bool(const SymbolRef &symbol)> receiver);
+
+  bool foreachVerifiedFileAssociation(StringRef filePath, function_ref<bool()> visit,
+      function_ref<bool(StringRef)> check,
+      function_ref<bool(StringRef unit, StringRef record, StringRef rawPath, StringRef module, StringRef rawModule,
+                        StringRef target, StringRef workDir, StringRef mainFile, bool isSystem)> receiver);
 
   bool foreachSymbolOccurrenceInFilePath(StringRef filePath,
                                          function_ref<bool(SymbolOccurrenceRef Occur)> Receiver);
@@ -270,7 +276,7 @@ bool IndexSystemImpl::init(StringRef StorePath,
     }
   }
 
-  auto dbase = db::Database::create(dbasePath, options.readonly, initialDBSize, Error);
+  auto dbase = db::Database::create(dbasePath, options.readonly, options.initialDatabaseSize ? options.initialDatabaseSize : initialDBSize, Error, options.maximumDatabaseSize);
   if (!dbase)
     return true;
 
@@ -296,6 +302,7 @@ bool IndexSystemImpl::init(StringRef StorePath,
 
   this->VisibilityChecker = std::make_shared<FileVisibilityChecker>(dbase, canonPathCache, options.useExplicitOutputUnits);
   this->SymIndex = std::make_shared<SymbolIndex>(dbase, idxStore, this->VisibilityChecker, options.verified);
+  this->SymIndex->setImportBudget(options.importBudget);
   this->PathIndex = std::make_shared<FilePathIndex>(dbase, idxStore, this->VisibilityChecker,
                                                     canonPathCache);
   this->IndexStore = IndexDatastore::create(idxStore,
@@ -597,6 +604,16 @@ bool IndexSystemImpl::foreachMainUnitContainingFile(StringRef filePath,
     return PathIndex->foreachMainUnitContainingFile(canonPath, std::move(receiver));
 }
 
+bool IndexSystemImpl::foreachVerifiedFileAssociation(StringRef filePath, function_ref<bool()> visit,
+      function_ref<bool(StringRef)> check,
+      function_ref<bool(StringRef unit, StringRef record, StringRef rawPath, StringRef module, StringRef rawModule,
+                        StringRef target, StringRef workDir, StringRef mainFile, bool isSystem)> receiver) {
+  // The checked caller already resolved this path. Do not recanonicalize it
+  // through the DB's potentially stale path cache.
+  return SymIndex->foreachVerifiedFileAssociation(CanonicalFilePathRef::getAsCanonicalPath(filePath),
+                                                   std::move(visit), std::move(check), std::move(receiver));
+}
+
 bool IndexSystemImpl::foreachSymbolInFilePath(StringRef filePath,
                                               function_ref<bool(const SymbolRef &symbol)> receiver) {
     auto canonPath = PathIndex->getCanonicalPath(filePath);
@@ -809,6 +826,15 @@ size_t IndexSystem::countOfCanonicalSymbolsWithKind(SymbolKind symKind, bool wor
 bool IndexSystem::foreachCanonicalSymbolOccurrenceByKind(SymbolKind symKind, bool workspaceOnly,
                                                          function_ref<bool(SymbolOccurrenceRef Occur)> Receiver) {
   return IMPL->foreachCanonicalSymbolOccurrenceByKind(symKind, workspaceOnly, std::move(Receiver));
+}
+
+Optional<ImportBudget> IndexSystem::remainingImportBudget() const { return IMPL->remainingImportBudget(); }
+
+bool IndexSystem::foreachVerifiedFileAssociation(StringRef filePath, function_ref<bool()> visit,
+      function_ref<bool(StringRef)> check,
+      function_ref<bool(StringRef unit, StringRef record, StringRef rawPath, StringRef module, StringRef rawModule,
+                        StringRef target, StringRef workDir, StringRef mainFile, bool isSystem)> receiver) {
+  return IMPL->foreachVerifiedFileAssociation(filePath, std::move(visit), std::move(check), std::move(receiver));
 }
 
 bool IndexSystem::foreachSymbolInFilePath(StringRef FilePath,

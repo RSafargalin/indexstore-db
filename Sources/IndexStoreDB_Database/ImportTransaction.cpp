@@ -171,8 +171,29 @@ IDCode ImportTransaction::Implementation::addModuleName(StringRef moduleName) {
   IDCode moduleCode = makeIDCodeFromString(moduleName);
   lmdb::val key{&moduleCode, sizeof(moduleCode)};
   lmdb::val val{moduleName.data(), moduleName.size()};
+  lmdb::val existing{};
+  if (moduleCode == IDCode() || (moduleNames.get(Txn, key, existing) &&
+      StringRef(existing.data(), existing.size()) != moduleName))
+    throw std::runtime_error("module name identity collision");
   moduleNames.put(Txn, key, val, MDB_NOOVERWRITE);
   return moduleCode;
+}
+
+IDCode ImportTransaction::Implementation::addRawPath(StringRef path) {
+  if (path.empty()) return IDCode();
+  auto code = makeIDCodeFromString(path);
+  if (code == IDCode()) throw std::runtime_error("invalid raw path identity");
+  auto &table = DBase->impl().getDBIRawPathByCode();
+  lmdb::val key{&code, sizeof(code)};
+  lmdb::val existing{};
+  if (table.get(Txn, key, existing)) {
+    if (StringRef(existing.data(), existing.size()) != path)
+      throw std::runtime_error("raw path identity collision");
+  } else {
+    lmdb::val value{path.data(), path.size()};
+    table.put(Txn, key, value, MDB_NOOVERWRITE);
+  }
+  return code;
 }
 
 void ImportTransaction::Implementation::addFileAssociationForProvider(IDCode provider, IDCode file, IDCode unit,
@@ -239,7 +260,7 @@ void ImportTransaction::Implementation::addUnitInfo(const UnitInfo &info) {
   assert(static_cast<uint32_t>(info.ProviderDepends.size()) == info.ProviderDepends.size());
   auto nanoTime = std::chrono::duration_cast<std::chrono::nanoseconds>(info.ModTime.time_since_epoch()).count();
   UnitInfoData infoData{ info.MainFileCode, info.OutFileCode, info.SysrootCode,
-    info.TargetCode,
+    info.TargetCode, info.WorkingDirectoryCode, info.RawMainFileCode,
     nanoTime,
     static_cast<uint16_t>(info.UnitName.size()),
     uint8_t(info.SymProviderKind),
@@ -445,6 +466,12 @@ void UnitDataImport::setMainFile(CanonicalFilePathRef mainFile) {
   MainFile = mainFile;
 }
 
+void UnitDataImport::setRawUnitPaths(StringRef workingDirectory, StringRef mainFile) {
+  assert(!IsUpToDate);
+  WorkingDirectory = workingDirectory.str();
+  RawMainFile = mainFile.str();
+}
+
 void UnitDataImport::setOutFileIdentifier(StringRef outFileIdentifier) {
   assert(!IsUpToDate);
   OutFileIdentifier = outFileIdentifier;
@@ -496,12 +523,23 @@ IDCode UnitDataImport::addUnitDependency(StringRef unitNameDep) {
   return unitDepCode;
 }
 
-IDCode UnitDataImport::addProviderDependency(StringRef providerName, CanonicalFilePathRef filePathDep, StringRef moduleName, bool isSystem, bool *isNewProvider) {
+IDCode UnitDataImport::addProviderDependency(StringRef providerName, CanonicalFilePathRef filePathDep, StringRef moduleName, bool isSystem, bool *isNewProvider, StringRef rawPath, Optional<StringRef> rawModule) {
   assert(!IsUpToDate);
   IDCode providerCode = makeIDCodeFromString(providerName);
   IDCode pathCode = makeIDCodeFromString(filePathDep.getPath());
   IDCode moduleNameCode = Import._impl()->addModuleName(moduleName);
-  UnitInfo::Provider prov{providerCode, pathCode};
+  IDCode rawPathCode = Import._impl()->addRawPath(rawPath);
+  IDCode rawModuleCode = Import._impl()->addModuleName(rawModule.getValueOr(moduleName));
+  UnitInfo::Provider prov{providerCode, pathCode, rawPathCode, moduleNameCode, rawModuleCode, isSystem ? 1ULL : 0ULL};
+  if (!rawPath.empty()) {
+    auto inserted = VerifiedProviderDepends.insert(prov);
+    if (!inserted.second) {
+      if (inserted.first->ModuleCode != moduleNameCode || inserted.first->RawModuleCode != rawModuleCode || inserted.first->IsSystem != prov.IsSystem)
+        throw std::runtime_error("conflicting raw provider association");
+      if (isNewProvider) *isNewProvider = false;
+      return providerCode;
+    }
+  }
   ProviderDepends.push_back(prov);
   {
     auto it = PrevProviderDepends.find(prov);
@@ -588,6 +626,8 @@ void UnitDataImport::commit() {
     FileDepends,
     UnitDepends,
     ProviderDepends,
+    import.addRawPath(WorkingDirectory),
+    import.addRawPath(RawMainFile),
   };
   import.addUnitInfo(info);
 
@@ -595,6 +635,12 @@ void UnitDataImport::commit() {
     import.removeUnitFileDependency(UnitCode, code);
   for (auto code : PrevUnitDepends)
     import.removeUnitUnitDependency(UnitCode, code);
-  for (auto &prov : PrevProviderDepends)
-    import.removeFileAssociationFromProvider(prov.ProviderCode, prov.FileCode, UnitCode);
+  // File references are normalized; an old spelling can disappear while
+  // another spelling in the same unit still refers to the same file.
+  std::unordered_set<UnitInfo::Provider> remainingFileReferences;
+  for (const auto &prov : ProviderDepends)
+    remainingFileReferences.insert({prov.ProviderCode, prov.FileCode});
+  for (const auto &prov : PrevProviderDepends)
+    if (!remainingFileReferences.count({prov.ProviderCode, prov.FileCode}))
+      import.removeFileAssociationFromProvider(prov.ProviderCode, prov.FileCode, UnitCode);
 }

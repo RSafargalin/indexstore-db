@@ -108,6 +108,16 @@ StringRef ReadTransaction::Implementation::getTargetName(IDCode targetCode) {
   return StringRef(data.data(), data.size());
 }
 
+StringRef ReadTransaction::Implementation::getRawPath(IDCode code, function_ref<bool(StringRef)> check) {
+  if (code == IDCode()) return {};
+  lmdb::val key{&code, sizeof(code)}, data{};
+  if (!DBase->impl().getDBIRawPathByCode().get(Txn, key, data)) return {};
+  StringRef path(data.data(), data.size());
+  if (check && !check(path)) throw std::runtime_error("raw path rejected");
+  if (makeIDCodeFromString(path) != code) throw std::runtime_error("invalid raw path identity");
+  return path;
+}
+
 StringRef ReadTransaction::Implementation::getModuleName(IDCode moduleNameCode) {
   if (moduleNameCode == IDCode()) {
     return StringRef();
@@ -204,6 +214,13 @@ static bool passFileReferencesForProviderCursor(lmdb::val &key,
   }
 }
 
+static bool validProviderFileData(const lmdb::val &value) {
+  if (value.size() != sizeof(TimestampedFileForProviderData)) return false;
+  const char *flag = value.data() + offsetof(TimestampedFileForProviderData, IsSystem);
+  const bool yes = true, no = false;
+  return memcmp(flag, &yes, sizeof(yes)) == 0 || memcmp(flag, &no, sizeof(no)) == 0;
+}
+
 bool ReadTransaction::Implementation::getProviderFileCodeReferences(IDCode provider,
     function_ref<bool(IDCode unitCode)> unitFilter,
     function_ref<bool(IDCode pathCode, IDCode unitCode, llvm::sys::TimePoint<> modTime, IDCode moduleNameCode, bool isSystem)> receiver, bool preserveUnits) {
@@ -219,7 +236,7 @@ bool ReadTransaction::Implementation::getProviderFileCodeReferences(IDCode provi
 
   if (preserveUnits) {
     do {
-      if (value.size() != sizeof(TimestampedFileForProviderData))
+      if (!validProviderFileData(value))
         throw std::runtime_error("invalid provider file metadata");
       TimestampedFileForProviderData entry;
       memcpy(&entry, value.data(), sizeof(entry));
@@ -569,13 +586,67 @@ std::pair<IDCode, StringRef> ReadTransaction::Implementation::decomposeFilePathV
   return std::make_pair(dirCode, fileName);
 }
 
-UnitInfo ReadTransaction::Implementation::getUnitInfo(IDCode unitCode) {
+UnitInfo ReadTransaction::Implementation::getUnitInfo(IDCode unitCode, function_ref<bool(StringRef)> check) {
   auto &db = DBase->impl();
-  return db.getUnitInfo(unitCode, Txn);
+  return db.getUnitInfo(unitCode, Txn, check);
 }
 
 UnitInfo ReadTransaction::Implementation::getUnitInfo(StringRef unitName) {
   return getUnitInfo(makeIDCodeFromString(unitName));
+}
+
+bool ReadTransaction::Implementation::foreachUnitContainingFileChecked(IDCode filePathCode,
+    function_ref<bool()> visit, function_ref<bool(IDCode)> receiver) {
+  auto cursor = lmdb::cursor::open(Txn, DBase->impl().getDBIUnitByFileDependency());
+  lmdb::val key{&filePathCode, sizeof(filePathCode)}, value{};
+  if (!cursor.get(key, value, MDB_SET_KEY)) return true;
+  do {
+    if (!visit()) return false;
+    if (value.size() != sizeof(IDCode)) throw std::runtime_error("invalid unit association");
+    IDCode unit;
+    memcpy(&unit, value.data(), sizeof(unit));
+    if (!receiver(unit)) return false;
+  } while (cursor.get(key, value, MDB_NEXT_DUP));
+  return true;
+}
+
+bool ReadTransaction::Implementation::matchesFilePath(IDCode code, StringRef expected,
+    function_ref<bool(StringRef)> check) {
+  auto &db = DBase->impl();
+  lmdb::val key{&code, sizeof(code)}, value{};
+  if (!db.getDBIFilenameByCode().get(Txn, key, value)) return false;
+  IDCode dirCode;
+  StringRef name;
+  std::tie(dirCode, name) = decomposeFilePathValue(value);
+  if (!check(name)) return false;
+  if (dirCode == IDCode()) return name == expected;
+  lmdb::val dirKey{&dirCode, sizeof(dirCode)}, dirValue{};
+  if (!db.getDBIDirNameByCode().get(Txn, dirKey, dirValue)) return false;
+  StringRef directory(dirValue.data(), dirValue.size());
+  if (!check(directory) || directory.empty() || makeIDCodeFromString(directory) != dirCode) return false;
+  if (!expected.startswith(directory)) return false;
+  auto suffix = expected.drop_front(directory.size());
+  if (!llvm::sys::path::is_separator(directory.back())) {
+    if (!suffix.startswith(llvm::sys::path::get_separator())) return false;
+    suffix = suffix.drop_front();
+  }
+  return suffix == name;
+}
+
+bool ReadTransaction::Implementation::hasProviderFileAssociation(IDCode provider, IDCode file, IDCode unit,
+    llvm::sys::TimePoint<> modTime, IDCode module, bool isSystem) {
+  auto cursor = lmdb::cursor::open(Txn, DBase->impl().getDBITimestampedFilesByProvider());
+  TimestampedFileForProviderData search{file, unit, IDCode(), 0, false};
+  lmdb::val key{&provider, sizeof(provider)}, value{};
+  if (!cursor.get(key, value, MDB_SET_KEY) || value.size() != sizeof(search)) return false;
+  value = lmdb::val{&search, sizeof(search)};
+  if (!cursor.get(key, value, MDB_GET_BOTH)) return false;
+  if (!cursor.get(key, value, MDB_GET_CURRENT) || !validProviderFileData(value)) return false;
+  TimestampedFileForProviderData actual;
+  memcpy(&actual, value.data(), sizeof(actual));
+  auto time = llvm::sys::TimePoint<>(std::chrono::nanoseconds(actual.NanoTime));
+  return actual.FileCode == file && actual.UnitCode == unit && time == modTime &&
+      actual.ModuleNameCode == module && actual.IsSystem == isSystem;
 }
 
 bool ReadTransaction::Implementation::foreachUnitContainingFile(IDCode filePathCode,
@@ -712,6 +783,10 @@ StringRef ReadTransaction::getTargetName(IDCode target) {
   return Impl->getTargetName(target);
 }
 
+StringRef ReadTransaction::getRawPath(IDCode rawPath, function_ref<bool(StringRef)> check) {
+  return Impl->getRawPath(rawPath, check);
+}
+
 StringRef ReadTransaction::getModuleName(IDCode moduleName) {
   return Impl->getModuleName(moduleName);
 }
@@ -800,12 +875,24 @@ IDCode ReadTransaction::getUnitFileIdentifierCode(StringRef filePath) {
   return Impl->getUnitPathCode(filePath);
 }
 
-UnitInfo ReadTransaction::getUnitInfo(IDCode unitCode) {
-  return Impl->getUnitInfo(unitCode);
+UnitInfo ReadTransaction::getUnitInfo(IDCode unitCode, function_ref<bool(StringRef)> check) {
+  return Impl->getUnitInfo(unitCode, check);
 }
 
 UnitInfo ReadTransaction::getUnitInfo(StringRef unitName) {
   return Impl->getUnitInfo(unitName);
+}
+
+bool ReadTransaction::foreachUnitContainingFileChecked(IDCode filePathCode, function_ref<bool()> visit,
+    function_ref<bool(IDCode)> receiver) {
+  return Impl->foreachUnitContainingFileChecked(filePathCode, visit, receiver);
+}
+bool ReadTransaction::matchesFilePath(IDCode code, StringRef expected, function_ref<bool(StringRef)> check) {
+  return Impl->matchesFilePath(code, expected, check);
+}
+bool ReadTransaction::hasProviderFileAssociation(IDCode provider, IDCode file, IDCode unit,
+    llvm::sys::TimePoint<> modTime, IDCode module, bool isSystem) {
+  return Impl->hasProviderFileAssociation(provider, file, unit, modTime, module, isSystem);
 }
 
 bool ReadTransaction::foreachUnitContainingFile(IDCode filePathCode,

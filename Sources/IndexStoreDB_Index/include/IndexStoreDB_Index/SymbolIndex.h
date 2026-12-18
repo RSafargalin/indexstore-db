@@ -14,6 +14,7 @@
 #define INDEXSTOREDB_INDEX_SYMBOLINDEX_H
 
 #include <IndexStoreDB_Support/LLVM.h>
+#include <IndexStoreDB_Index/ImportBudget.h>
 #include <IndexStoreDB_LLVMSupport/llvm_ADT_OptionSet.h>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_Chrono.h>
 #include <memory>
@@ -41,6 +42,7 @@ namespace index {
   class SymbolDataProvider;
   typedef std::shared_ptr<SymbolDataProvider> SymbolDataProviderRef;
 
+
 class SymbolIndex {
 public:
   SymbolIndex(db::DatabaseRef dbase, indexstore::IndexStoreRef indexStore,
@@ -50,6 +52,11 @@ public:
   db::DatabaseRef getDBase() const;
 
   bool importSymbols(db::ImportTransaction &Import, SymbolDataProviderRef Provider);
+  void setImportBudget(Optional<ImportBudget> budget);
+  Optional<ImportBudget> remainingImportBudget() const;
+  bool chargeImport(ArrayRef<StringRef> fields);
+  bool chargeImportSize(size_t bytes);
+  bool importBudgetExceeded() const;
 
   void printStats(raw_ostream &OS);
 
@@ -67,6 +74,11 @@ public:
 
   bool foreachSymbolInFilePath(CanonicalFilePathRef filePath,
                                function_ref<bool(SymbolRef Occur)> Receiver);
+
+  bool foreachVerifiedFileAssociation(CanonicalFilePathRef filePath, function_ref<bool()> visit,
+      function_ref<bool(StringRef)> check,
+      function_ref<bool(StringRef unit, StringRef record, StringRef rawPath, StringRef module, StringRef rawModule,
+                        StringRef target, StringRef workDir, StringRef mainFile, bool isSystem)> receiver);
 
   bool foreachSymbolOccurrenceInFilePath(CanonicalFilePathRef filePath,
                                          function_ref<bool(SymbolOccurrenceRef Occur)> Receiver);

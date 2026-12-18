@@ -60,6 +60,15 @@ public final class IndexStoreDB {
   let delegate: IndexDelegate?
   let impl: UnsafeMutableRawPointer // indexstoredb_index_t
 
+  /// Remaining work budget after a bounded verified import, if one was supplied.
+  public var remainingImportBudget: RawIndexStoreBudget? {
+    var native = indexstoredb_raw_budget_t()
+    guard indexstoredb_index_remaining_import_budget(impl, &native) else { return nil }
+    return RawIndexStoreBudget(visits: native.remaining_visits,
+                               stringBytes: native.remaining_string_bytes,
+                               maximumFieldBytes: native.maximum_field_bytes)
+  }
+
   /// Create or open an IndexStoreDB at the givin `databasePath`.
   ///
   /// * Parameters:
@@ -93,7 +102,10 @@ public final class IndexStoreDB {
     listenToUnitEvents: Bool = true,
     prefixMappings: [PathMapping] = [],
     verified: Bool = false,
-    verifiedUnitNames: [String]? = nil
+    verifiedUnitNames: [String]? = nil,
+    initialDatabaseSize: Int? = nil,
+    maximumDatabaseSize: Int? = nil,
+    importBudget: RawIndexStoreBudget? = nil
   ) throws {
     self.delegate = delegate
 
@@ -109,13 +121,33 @@ public final class IndexStoreDB {
     indexstoredb_creation_options_use_explicit_output_units(options, useExplicitOutputUnits)
     indexstoredb_creation_options_wait(options, wait)
     indexstoredb_creation_options_verified(options, verified)
+    if let initialDatabaseSize, initialDatabaseSize <= 0 { throw IndexStoreDBError.workLimitExceeded }
+    if let maximumDatabaseSize, maximumDatabaseSize <= 0 { throw IndexStoreDBError.workLimitExceeded }
+    indexstoredb_creation_options_database_sizes(options, initialDatabaseSize ?? 0, maximumDatabaseSize ?? 0)
+    var availableBudget = importBudget
     if let verifiedUnitNames {
-      guard verifiedUnitNames.allSatisfy({ !$0.isEmpty && !$0.utf8.contains(0) }) else {
-        throw IndexStoreDBError.create("invalid expected unit name")
+      for name in verifiedUnitNames {
+        if var budget = availableBudget {
+          let count = name.utf8.count
+          guard budget.remainingVisits > 0, count <= budget.maximumFieldBytes,
+                UInt64(count) <= budget.remainingStringBytes else { throw IndexStoreDBError.workLimitExceeded }
+          budget.remainingVisits -= 1
+          budget.remainingStringBytes -= UInt64(count)
+          availableBudget = budget
+        }
+        guard !name.isEmpty, !name.utf8.contains(0) else {
+          throw IndexStoreDBError.create("invalid expected unit name")
+        }
       }
       let names = verifiedUnitNames.map { UnsafePointer($0.withCString(strdup)!) }
       defer { for name in names { free(UnsafeMutablePointer(mutating: name)) } }
       indexstoredb_creation_options_verified_unit_names(options, names, names.count)
+    }
+    if let budget = availableBudget {
+      var native = indexstoredb_raw_budget_t(remaining_visits: budget.remainingVisits,
+                                             remaining_string_bytes: budget.remainingStringBytes,
+                                             maximum_field_bytes: budget.maximumFieldBytes)
+      indexstoredb_creation_options_import_budget(options, &native)
     }
     indexstoredb_creation_options_readonly(options, readonly)
     indexstoredb_creation_options_enable_out_of_date_file_watching(options, enableOutOfDateFileWatching)
@@ -135,6 +167,9 @@ public final class IndexStoreDB {
       options, &error
     ) else {
       defer { indexstoredb_error_dispose(error) }
+      if let error, indexstoredb_error_is_work_limit_exceeded(error) {
+        throw IndexStoreDBError.workLimitExceeded
+      }
       if let error, indexstoredb_error_is_incomplete_import(error) {
         throw IndexStoreDBError.incompleteImport
       }
@@ -472,7 +507,8 @@ public final class IndexStoreDB {
   }
 
   @discardableResult
-  func forEachSymbol(inFilePath filePath: String, body: (Symbol) -> Bool) -> Bool {
+  public func forEachSymbol(inFilePath filePath: String, body: (Symbol) -> Bool) -> Bool {
+    guard !filePath.utf8.contains(0) else { return false }
     return withoutActuallyEscaping(body) { body in
       return indexstoredb_index_symbols_contained_in_file_path(impl, filePath) { symbol in
         return body(Symbol(symbol))
@@ -481,7 +517,8 @@ public final class IndexStoreDB {
   }
 
   @discardableResult
-  func forEachSymbolOccurrence(inFilePath filePath: String, body: (SymbolOccurrence) -> Bool) -> Bool {
+  public func forEachSymbolOccurrence(inFilePath filePath: String, body: (SymbolOccurrence) -> Bool) -> Bool {
+    guard !filePath.utf8.contains(0) else { return false }
     return withoutActuallyEscaping(body) { body in
       return indexstoredb_index_symbol_occurrences_in_file_path(impl, filePath) { occur in
         return body(SymbolOccurrence(occur))

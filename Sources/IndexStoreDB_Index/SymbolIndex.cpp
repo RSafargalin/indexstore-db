@@ -22,6 +22,7 @@
 
 #include <IndexStoreDB_Index/IndexStoreCXX.h>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_Mutex.h>
+#include <IndexStoreDB_LLVMSupport/llvm_Support_ConvertUTF.h>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_raw_ostream.h>
 
 #include <atomic>
@@ -29,6 +30,7 @@
 #include <unordered_set>
 #include <deque>
 #include <stdexcept>
+#include <mutex>
 
 using namespace IndexStoreDB;
 using namespace IndexStoreDB::index;
@@ -40,6 +42,9 @@ namespace {
 class SymbolIndexImpl {
   DatabaseRef DBase;
   const bool Verified;
+  mutable std::mutex ImportBudgetLock;
+  Optional<ImportBudget> Budget;
+  bool BudgetExceeded = false;
   indexstore::IndexStoreRef IdxStore;
   std::shared_ptr<FileVisibilityChecker> VisibilityChecker;
 
@@ -58,6 +63,11 @@ public:
   DatabaseRef getDBase() const { return DBase; }
 
   bool importSymbols(ImportTransaction &Import, SymbolDataProviderRef Provider);
+  void setImportBudget(Optional<ImportBudget> budget) { Budget = budget; }
+  Optional<ImportBudget> remainingImportBudget() const;
+  bool chargeImport(ArrayRef<StringRef> fields);
+  bool chargeImportSize(size_t bytes);
+  bool importBudgetExceeded() const;
   void printStats(raw_ostream &OS);
 
   void dumpProviderFileAssociations(raw_ostream &OS);
@@ -77,6 +87,11 @@ public:
 
   bool foreachSymbolInFilePath(CanonicalFilePathRef filePath,
                                function_ref<bool(SymbolRef Symbol)> Receiver);
+
+  bool foreachVerifiedFileAssociation(CanonicalFilePathRef filePath, function_ref<bool()> visit,
+      function_ref<bool(StringRef)> check,
+      function_ref<bool(StringRef unit, StringRef record, StringRef rawPath, StringRef module, StringRef rawModule,
+                        StringRef target, StringRef workDir, StringRef mainFile, bool isSystem)> receiver);
 
   bool foreachSymbolOccurrenceInFilePath(CanonicalFilePathRef filePath,
                                          function_ref<bool(SymbolOccurrenceRef Occur)> Receiver);
@@ -128,11 +143,64 @@ private:
                                             bool allDeclarationsAndDefinitions = false);
   std::vector<SymbolDataProviderRef> lookupProvidersForUSR(StringRef USR, SymbolRoleSet roles, SymbolRoleSet relatedRoles);
   std::vector<std::pair<SymbolDataProviderRef, bool>> findCanonicalProvidersForUSR(IDCode usrCode);
-  SymbolDataProviderRef createVisibleProviderForCode(IDCode providerCode, ReadTransaction &reader);
-  SymbolDataProviderRef createProviderForCode(IDCode providerCode, ReadTransaction &reader, function_ref<bool(const UnitInfo &)> unitFilter);
+  SymbolDataProviderRef createVisibleProviderForCode(IDCode providerCode, ReadTransaction &reader, Optional<IDCode> fileFilter = None);
+  bool foreachVisibleProviderInFilePath(CanonicalFilePathRef path, function_ref<bool(SymbolDataProviderRef)> receiver);
+  SymbolDataProviderRef createProviderForCode(IDCode providerCode, ReadTransaction &reader, function_ref<bool(const UnitInfo &)> unitFilter, Optional<IDCode> fileFilter = None);
 };
 
 } // anonymous namespace
+
+Optional<ImportBudget> SymbolIndexImpl::remainingImportBudget() const {
+  std::lock_guard<std::mutex> lock(ImportBudgetLock);
+  return Budget;
+}
+
+bool SymbolIndexImpl::importBudgetExceeded() const {
+  std::lock_guard<std::mutex> lock(ImportBudgetLock);
+  return BudgetExceeded;
+}
+
+bool SymbolIndexImpl::chargeImportSize(size_t bytes) {
+  std::lock_guard<std::mutex> lock(ImportBudgetLock);
+  if (!Budget) return true;
+  if (BudgetExceeded || !Budget->remainingVisits || bytes > Budget->maximumFieldBytes ||
+      bytes > Budget->remainingStringBytes) {
+    BudgetExceeded = true;
+    return false;
+  }
+  --Budget->remainingVisits;
+  Budget->remainingStringBytes -= bytes;
+  return true;
+}
+
+bool SymbolIndexImpl::chargeImport(ArrayRef<StringRef> fields) {
+  std::lock_guard<std::mutex> lock(ImportBudgetLock);
+  if (Budget) {
+    if (BudgetExceeded || !Budget->remainingVisits) {
+      BudgetExceeded = true;
+      return false;
+    }
+    --Budget->remainingVisits;
+    for (auto field : fields) {
+      if (field.size() > Budget->maximumFieldBytes || field.size() > Budget->remainingStringBytes) {
+        BudgetExceeded = true;
+        return false;
+      }
+      Budget->remainingStringBytes -= field.size();
+    }
+  }
+  if (Verified) {
+    for (auto field : fields) {
+      if (field.empty()) continue;
+      if (!field.data()) return false;
+      auto start = reinterpret_cast<const llvm::UTF8 *>(field.data());
+      auto end = start + field.size();
+      if (field.find('\0') != StringRef::npos || !llvm::isLegalUTF8String(&start, end))
+        return false;
+    }
+  }
+  return true;
+}
 
 bool SymbolIndexImpl::importSymbols(ImportTransaction &import, SymbolDataProviderRef Provider) {
   ++NumProvidersAdded;
@@ -152,6 +220,7 @@ bool SymbolIndexImpl::importSymbols(ImportTransaction &import, SymbolDataProvide
                                       SymbolInfo Info,
                                       SymbolRoleSet Roles,
                                       SymbolRoleSet RelatedRoles)->bool {
+    if (!chargeImport({USR, Name})) return false;
     char *copiedStr = Alloc.Allocate<char>(Name.size());
     std::uninitialized_copy(Name.begin(), Name.end(), copiedStr);
     StringRef copiedName = StringRef(copiedStr, Name.size());
@@ -166,13 +235,14 @@ bool SymbolIndexImpl::importSymbols(ImportTransaction &import, SymbolDataProvide
       pair.first->second.RelatedRoles |= RelatedRoles;
     }
     return true;
-  });
+  }, [&](StringRef field) { return chargeImport({field}); });
   if (!complete && Verified)
     return false;
 
   IDCode providerCode = import.addProviderName(Provider->getIdentifier());
   bool hasTestSymbols = false;
   for (auto &coreSym : CoreSymbols) {
+    if (!chargeImport({coreSym.first(), coreSym.second.Name})) return false;
     import.addSymbolInfo(providerCode, coreSym.first(), coreSym.second.Name,
                          coreSym.second.SymInfo, coreSym.second.Roles, coreSym.second.RelatedRoles);
     if (coreSym.second.SymInfo.Properties.contains(SymbolProperty::UnitTest) &&
@@ -215,13 +285,13 @@ void SymbolIndexImpl::dumpProviderFileAssociations(raw_ostream &OS) {
   });
 }
 
-SymbolDataProviderRef SymbolIndexImpl::createVisibleProviderForCode(IDCode providerCode, ReadTransaction &reader) {
+SymbolDataProviderRef SymbolIndexImpl::createVisibleProviderForCode(IDCode providerCode, ReadTransaction &reader, Optional<IDCode> fileFilter) {
   return createProviderForCode(providerCode, reader, [&](const UnitInfo &unitInfo) -> bool {
     return VisibilityChecker->isUnitVisible(unitInfo, reader, Verified);
-  });
+  }, fileFilter);
 }
 
-SymbolDataProviderRef SymbolIndexImpl::createProviderForCode(IDCode providerCode, ReadTransaction &reader, function_ref<bool(const UnitInfo &)> unitFilter) {
+SymbolDataProviderRef SymbolIndexImpl::createProviderForCode(IDCode providerCode, ReadTransaction &reader, function_ref<bool(const UnitInfo &)> unitFilter, Optional<IDCode> fileFilter) {
   StringRef recordName = reader.getProviderName(providerCode);
   if (recordName.empty() || (Verified && makeIDCodeFromString(recordName) != providerCode)) {
     ++NumMissingProvidersLookedUp;
@@ -244,11 +314,19 @@ SymbolDataProviderRef SymbolIndexImpl::createProviderForCode(IDCode providerCode
     return unitFilter(unitInfo);
   };
   bool complete = reader.getProviderFileCodeReferences(providerCode, unitCodeFilter, [&](IDCode pathCode, IDCode unitCode, llvm::sys::TimePoint<> modTime, IDCode moduleNameCode, bool isSystem) -> bool {
+    if (fileFilter && pathCode != *fileFilter)
+      return true;
     auto unitInfo = reader.getUnitInfo(unitCode);
     assert(!unitInfo.isInvalid());
-    if (Verified && (unitInfo.ModTime != modTime ||
-        std::find(unitInfo.ProviderDepends.begin(), unitInfo.ProviderDepends.end(), UnitInfo::Provider{providerCode, pathCode}) == unitInfo.ProviderDepends.end()))
-      throw std::runtime_error("invalid provider unit association");
+    if (Verified) {
+      auto first = std::find_if(unitInfo.ProviderDepends.begin(), unitInfo.ProviderDepends.end(),
+          [&](const UnitInfo::Provider &provider) { return provider.ProviderCode == providerCode && provider.FileCode == pathCode; });
+      // A normalized provider row represents the first raw association of this
+      // file/unit/record. Other alias spellings may carry distinct metadata.
+      if (unitInfo.ModTime != modTime || first == unitInfo.ProviderDepends.end() ||
+          first->ModuleCode != moduleNameCode || first->IsSystem != uint64_t(isSystem))
+        throw std::runtime_error("invalid provider unit association");
+    }
 
     if (!providerKind.hasValue()) {
       providerKind = unitInfo.SymProviderKind;
@@ -499,75 +577,105 @@ size_t SymbolIndexImpl::countOfCanonicalSymbolsWithKind(SymbolKind symKind, bool
   return totalCount;
 }
 
+bool SymbolIndexImpl::foreachVisibleProviderInFilePath(
+    CanonicalFilePathRef filePath,
+    function_ref<bool(SymbolDataProviderRef)> receiver) {
+  ReadTransaction reader(DBase);
+  IDCode filePathCode = reader.getFilePathCode(filePath);
+  std::unordered_set<IDCode> visited;
+  return reader.foreachUnitContainingFile(filePathCode, [&](ArrayRef<IDCode> codes) -> bool {
+    for (IDCode code : codes) {
+      auto unit = reader.getUnitInfo(code);
+      if (unit.isInvalid()) {
+        if (Verified)
+          throw std::runtime_error("missing unit for file");
+        continue;
+      }
+      std::unordered_set<IDCode> checkedProviders;
+      for (const auto &provider : unit.ProviderDepends) {
+        if (provider.FileCode != filePathCode) continue;
+        if (Verified && checkedProviders.insert(provider.ProviderCode).second &&
+            (provider.IsSystem > 1 || !reader.hasProviderFileAssociation(provider.ProviderCode, filePathCode,
+                code, unit.ModTime, provider.ModuleCode, provider.IsSystem != 0)))
+          throw std::runtime_error("inconsistent provider file association");
+        if (!visited.insert(provider.ProviderCode).second) continue;
+        auto record = createVisibleProviderForCode(provider.ProviderCode, reader, filePathCode);
+        if (record && !receiver(std::move(record)))
+          return false;
+      }
+    }
+    return true;
+  });
+}
+
+bool SymbolIndexImpl::foreachVerifiedFileAssociation(CanonicalFilePathRef filePath, function_ref<bool()> visit,
+      function_ref<bool(StringRef)> check,
+      function_ref<bool(StringRef unit, StringRef record, StringRef rawPath, StringRef module, StringRef rawModule,
+                        StringRef target, StringRef workDir, StringRef mainFile, bool isSystem)> receiver) {
+  if (!Verified) return false;
+  ReadTransaction reader(DBase);
+  IDCode pathCode = reader.getFilePathCode(filePath);
+  return reader.foreachUnitContainingFileChecked(pathCode, visit, [&](IDCode code) {
+    auto unit = reader.getUnitInfo(code, check);
+    if (unit.isInvalid()) throw std::runtime_error("missing unit for raw association");
+    bool checkedPath = false;
+    std::unordered_set<IDCode> checkedProviders;
+    StringRef workDir, mainFile, target;
+    for (const auto &provider : unit.ProviderDepends) {
+      if (!visit()) return false;
+      if (provider.FileCode != pathCode) continue;
+      if (!checkedPath) {
+        if (!reader.matchesFilePath(pathCode, filePath.getPath(), check)) return false;
+        workDir = reader.getRawPath(unit.WorkingDirectoryCode, check);
+        mainFile = reader.getRawPath(unit.RawMainFileCode, check);
+        target = reader.getTargetName(unit.TargetCode);
+        if (!check(target)) return false;
+        if ((unit.WorkingDirectoryCode != IDCode() && workDir.empty()) ||
+            (unit.HasMainFile && mainFile.empty()) ||
+            (unit.TargetCode != IDCode() && (target.empty() || makeIDCodeFromString(target) != unit.TargetCode)))
+          throw std::runtime_error("missing raw unit metadata");
+        checkedPath = true;
+      }
+      if (checkedProviders.insert(provider.ProviderCode).second) {
+        if (!visit()) return false;
+        if (provider.IsSystem > 1 || !reader.hasProviderFileAssociation(provider.ProviderCode, pathCode,
+                code, unit.ModTime, provider.ModuleCode, provider.IsSystem != 0))
+          throw std::runtime_error("inconsistent provider file association");
+      }
+      auto record = reader.getProviderName(provider.ProviderCode);
+      auto spelling = reader.getRawPath(provider.RawPathCode, check);
+      auto module = reader.getModuleName(provider.ModuleCode);
+      auto rawModule = reader.getModuleName(provider.RawModuleCode);
+      if (!check(record) || !check(module) || !check(rawModule)) return false;
+      if (record.empty() || makeIDCodeFromString(record) != provider.ProviderCode || spelling.empty() ||
+          (provider.ModuleCode != IDCode() && (module.empty() || makeIDCodeFromString(module) != provider.ModuleCode)) ||
+          (provider.RawModuleCode != IDCode() && (rawModule.empty() || makeIDCodeFromString(rawModule) != provider.RawModuleCode)) ||
+          provider.IsSystem > 1)
+        throw std::runtime_error("missing raw association metadata");
+      if (!receiver(unit.UnitName, record, spelling, module, rawModule, target, workDir, mainFile, provider.IsSystem != 0))
+        return false;
+    }
+    return true;
+  });
+}
+
 bool SymbolIndexImpl::foreachSymbolInFilePath(CanonicalFilePathRef filePath,
                                               function_ref<bool(SymbolRef Symbol)> Receiver) {
-    bool didFinish = true;
-    ReadTransaction reader(DBase);
-
-    IDCode filePathCode = reader.getFilePathCode(filePath);
-    reader.foreachUnitContainingFile(filePathCode, [&](ArrayRef<IDCode> idCodes) -> bool {
-        for (IDCode idCode : idCodes) {
-            UnitInfo unitInfo = reader.getUnitInfo(idCode);
-
-            for (UnitInfo::Provider provider : unitInfo.ProviderDepends) {
-                IDCode providerCode = provider.ProviderCode;
-                if (provider.FileCode == filePathCode) {
-                    auto record = createVisibleProviderForCode(providerCode, reader);
-                    if (!record) {
-                        continue;
-                    }
-                    didFinish = record->foreachCoreSymbolData([&](StringRef usr,
-                                                                  StringRef name,
-                                                                  SymbolInfo info,
-                                                                  SymbolRoleSet roles,
-                                                                  SymbolRoleSet relatedRoles) -> bool {
-
-                      if (roles.containsAny(SymbolRoleSet(SymbolRole::Definition) | SymbolRole::Declaration)) {
-                        return Receiver(std::make_shared<Symbol>(info, name, usr));
-                      } else {
-                        return true;
-                      }
-                    });
-
-                    return false;
-                }
-            }
-        }
-
-        return true;
+  return foreachVisibleProviderInFilePath(filePath, [&](SymbolDataProviderRef record) {
+    return record->foreachCoreSymbolData([&](StringRef usr, StringRef name, SymbolInfo info,
+                                              SymbolRoleSet roles, SymbolRoleSet relatedRoles) {
+      if (roles.containsAny(SymbolRoleSet(SymbolRole::Definition) | SymbolRole::Declaration))
+        return Receiver(std::make_shared<Symbol>(info, name, usr));
+      return true;
     });
-
-    return didFinish;
+  });
 }
 
 bool SymbolIndexImpl::foreachSymbolOccurrenceInFilePath(CanonicalFilePathRef filePath,
                                                         function_ref<bool(SymbolOccurrenceRef Occur)> Receiver) {
-  bool didFinish = true;
-  ReadTransaction reader(DBase);
-
-  IDCode filePathCode = reader.getFilePathCode(filePath);
-  reader.foreachUnitContainingFile(filePathCode, [&](ArrayRef<IDCode> idCodes) -> bool {
-    for (IDCode idCode : idCodes) {
-      UnitInfo unitInfo = reader.getUnitInfo(idCode);
-
-      for (UnitInfo::Provider provider : unitInfo.ProviderDepends) {
-        IDCode providerCode = provider.ProviderCode;
-        if (provider.FileCode == filePathCode) {
-          auto record = createVisibleProviderForCode(providerCode, reader);
-          if (!record) {
-            continue;
-          }
-          didFinish = record->foreachSymbolOccurrence(Receiver);
-
-          return false;
-        }
-      }
-    }
-
-    return true;
+  return foreachVisibleProviderInFilePath(filePath, [&](SymbolDataProviderRef record) {
+    return record->foreachSymbolOccurrence(Receiver);
   });
-
-  return didFinish;
 }
 
 bool SymbolIndexImpl::foreachCanonicalSymbolOccurrenceByKind(SymbolKind symKind, bool workspaceOnly,
@@ -725,6 +833,12 @@ void SymbolIndex::dumpProviderFileAssociations(raw_ostream &OS) {
   return IMPL->dumpProviderFileAssociations(OS);
 }
 
+void SymbolIndex::setImportBudget(Optional<ImportBudget> budget) { IMPL->setImportBudget(budget); }
+Optional<ImportBudget> SymbolIndex::remainingImportBudget() const { return IMPL->remainingImportBudget(); }
+bool SymbolIndex::chargeImport(ArrayRef<StringRef> fields) { return IMPL->chargeImport(fields); }
+bool SymbolIndex::chargeImportSize(size_t bytes) { return IMPL->chargeImportSize(bytes); }
+bool SymbolIndex::importBudgetExceeded() const { return IMPL->importBudgetExceeded(); }
+
 bool SymbolIndex::foreachSymbolOccurrenceByUSR(StringRef USR,
                                                 SymbolRoleSet RoleSet,
                        function_ref<bool(SymbolOccurrenceRef Occur)> Receiver) {
@@ -769,6 +883,13 @@ size_t SymbolIndex::countOfCanonicalSymbolsWithKind(SymbolKind symKind, bool wor
 bool SymbolIndex::foreachCanonicalSymbolOccurrenceByKind(SymbolKind symKind, bool workspaceOnly,
                                                          function_ref<bool(SymbolOccurrenceRef Occur)> Receiver) {
   return IMPL->foreachCanonicalSymbolOccurrenceByKind(symKind, workspaceOnly, std::move(Receiver));
+}
+
+bool SymbolIndex::foreachVerifiedFileAssociation(CanonicalFilePathRef filePath, function_ref<bool()> visit,
+      function_ref<bool(StringRef)> check,
+      function_ref<bool(StringRef unit, StringRef record, StringRef rawPath, StringRef module, StringRef rawModule,
+                        StringRef target, StringRef workDir, StringRef mainFile, bool isSystem)> receiver) {
+  return IMPL->foreachVerifiedFileAssociation(filePath, std::move(visit), std::move(check), std::move(receiver));
 }
 
 bool SymbolIndex::foreachSymbolInFilePath(CanonicalFilePathRef filePath,

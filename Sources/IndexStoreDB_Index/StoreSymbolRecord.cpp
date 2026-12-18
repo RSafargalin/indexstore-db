@@ -17,6 +17,7 @@
 #include <IndexStoreDB_Support/Path.h>
 #include <IndexStoreDB_LLVMSupport/llvm_ADT_ArrayRef.h>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_FileSystem.h>
+#include <IndexStoreDB_LLVMSupport/llvm_Support_ConvertUTF.h>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_Path.h>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_raw_ostream.h>
 
@@ -152,9 +153,33 @@ static SymbolInfo getSymbolInfo(IndexRecordSymbol sym) {
                 convertStoreLanguage(sym.getLanguage()) };
 }
 
+static bool validNativeString(StringRef field) {
+  if (field.empty()) return true;
+  if (!field.data()) return false;
+  auto start = reinterpret_cast<const llvm::UTF8 *>(field.data());
+  auto end = start + field.size();
+  return field.find('\0') == StringRef::npos && llvm::isLegalUTF8String(&start, end);
+}
+
+static bool copyNativeSymbolField(StringRef field, std::string &value,
+    function_ref<bool(StringRef)> check = nullptr) {
+  // When importing, the caller checks size before inspecting or copying bytes.
+  if (check ? !check(field) : !validNativeString(field)) return false;
+  if (!field.empty() && !field.data()) return false;
+  try {
+    value = field.str();
+    return true;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
 static SymbolRef convertSymbol(IndexRecordSymbol sym) {
-  return std::make_shared<Symbol>(getSymbolInfo(sym),
-    sym.getName(), sym.getUSR());
+  auto info = getSymbolInfo(sym);
+  std::string name, usr;
+  if (!copyNativeSymbolField(sym.getName(), name) || !copyNativeSymbolField(sym.getUSR(), usr))
+    return nullptr;
+  return std::make_shared<Symbol>(info, name, usr);
 }
 
 static SymbolRoleSet convertFromIndexStoreRoles(uint64_t Roles, bool isCanonical) {
@@ -223,11 +248,13 @@ public:
 
   bool operator()(IndexRecordOccurrence RecSym) {
     auto Sym = convertSymbol(RecSym.getSymbol());
+    if (!Sym) return false;
     SymbolRoleSet OccurRoles = convertFromIndexStoreRoles(RecSym.getRoles(), Sym->getSymbolInfo());
     SmallVector<SymbolRelation, 4> Relations;
     if (!RecSym.foreachRelation([&](IndexSymbolRelation Rel) -> bool {
       SymbolRoleSet Roles = convertFromIndexStoreRoles(Rel.getRoles(), /*isCanonical=*/false);
       SymbolRef RelSym = convertSymbol(Rel.getSymbol());
+      if (!RelSym) return false;
       Relations.emplace_back(Roles, std::move(RelSym));
       return true;
     }))
@@ -279,14 +306,18 @@ bool StoreSymbolRecord::foreachCoreSymbolData(function_ref<bool(StringRef USR,
                                                                 StringRef Name,
                                                                 SymbolInfo Info,
                                                                 SymbolRoleSet Roles,
-                                                                SymbolRoleSet RelatedRoles)> Receiver) {
+                                                                SymbolRoleSet RelatedRoles)> Receiver,
+    function_ref<bool(StringRef)> check) {
   bool Finished;
   bool Err = doForData([&](IndexRecordReader &Reader) {
     Finished = Reader.foreachSymbol(/*noCache=*/true, [&](IndexRecordSymbol sym)->bool {
       auto symInfo = getSymbolInfo(sym);
-      return Receiver(sym.getUSR(), sym.getName(), symInfo,
-                      convertFromIndexStoreRoles(sym.getRoles(), symInfo),
-                      convertFromIndexStoreRoles(sym.getRelatedRoles(), /*isCanonical=*/false));
+      auto roles = convertFromIndexStoreRoles(sym.getRoles(), symInfo);
+      auto relatedRoles = convertFromIndexStoreRoles(sym.getRelatedRoles(), /*isCanonical=*/false);
+      std::string usr, name;
+      if (!copyNativeSymbolField(sym.getUSR(), usr, check) ||
+          !copyNativeSymbolField(sym.getName(), name, check)) return false;
+      return Receiver(usr, name, symInfo, roles, relatedRoles);
     });
   });
 
@@ -296,12 +327,19 @@ bool StoreSymbolRecord::foreachCoreSymbolData(function_ref<bool(StringRef USR,
 bool StoreSymbolRecord::foreachSymbolOccurrence(function_ref<bool(SymbolOccurrenceRef Occur)> Receiver) {
   bool Finished;
   bool Err = doForData([&](IndexRecordReader &Reader) {
-    // Return all occurrences.
+    // libIndexStore omits the occurrence block of a record without symbols.
+    bool hasSymbols = false;
+    bool symbolsComplete = Reader.foreachSymbol(/*noCache=*/true, [&](IndexRecordSymbol) {
+      hasSymbols = true;
+      return false;
+    });
+    if (!hasSymbols) {
+      Finished = symbolsComplete;
+      return;
+    }
     auto Pred = [](IndexRecordOccurrence) -> bool { return true; };
     PredOccurrenceConverter Converter(*this, Pred, Receiver);
-    Finished = Reader.foreachOccurrence(/*symbolsFilter=*/None,
-                                        /*relatedSymbolsFilter=*/None,
-                                        Converter);
+    Finished = Reader.foreachOccurrence(Converter);
   });
 
   return !Err && Finished;
@@ -312,8 +350,14 @@ static bool searchDeclsByUSR(IndexRecordReader &Reader,
            SmallVectorImpl<IndexRecordSymbol> &FoundDecls) {
 
   SmallVector<db::IDCode, 8> NotFoundUSRs(USRs.begin(), USRs.end());
+  bool invalid = false;
   auto filter = [&](IndexRecordSymbol RecSym, bool &stop) -> bool {
-    db::IDCode RecSymUSRCode = db::makeIDCodeFromString(RecSym.getUSR());
+    StringRef usr = RecSym.getUSR();
+    if (!validNativeString(usr)) {
+      invalid = stop = true;
+      return false;
+    }
+    db::IDCode RecSymUSRCode = db::makeIDCodeFromString(usr);
     auto It = std::find(NotFoundUSRs.begin(), NotFoundUSRs.end(), RecSymUSRCode);
     if (It == NotFoundUSRs.end())
       return false;
@@ -327,7 +371,7 @@ static bool searchDeclsByUSR(IndexRecordReader &Reader,
     FoundDecls.push_back(sym);
   };
 
-  return Reader.searchSymbols(filter, receiver);
+  return Reader.searchSymbols(filter, receiver) && !invalid;
 }
 
 namespace {

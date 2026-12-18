@@ -107,6 +107,7 @@ class StoreUnitRepo : public std::enable_shared_from_this<StoreUnitRepo> {
   const bool VerifiedImport;
   const std::unordered_set<std::string> ExpectedUnits;
   std::atomic<bool> ImportFailed{false};
+  std::atomic<bool> ImportLimitExceeded{false};
   std::shared_ptr<IndexSystemDelegate> Delegate;
   std::shared_ptr<CanonicalPathCache> CanonPathCache;
 
@@ -136,6 +137,7 @@ public:
   }
 
   bool importFailed() const { return ImportFailed.load(); }
+  bool importLimitExceeded() const { return ImportLimitExceeded.load(); }
 
   void onFilesChange(std::vector<UnitEventInfo> evts,
                      std::shared_ptr<UnitProcessingSession> processSession,
@@ -407,7 +409,7 @@ void StoreUnitRepo::onFilesChange(std::vector<UnitEventInfo> evts,
         break;
       } catch (db::MapFullError err) {
         // If we hit the map size limit try again but only for a limited number of times.
-        if (tries > 6) {
+        if (tries > 6 && !SymIndex->getDBase()->hasMapLimit()) {
           // If it still fails after doubling the map size 6 times then something is going
           // wrong so give up. The value 6 was obtained by taking the largest known single
           // unit, which required 5 doublings, and adding 1 for margin of error.
@@ -434,7 +436,7 @@ void StoreUnitRepo::onFilesChange(std::vector<UnitEventInfo> evts,
         switch (evt.kind) {
         case IndexStore::UnitEvent::Kind::Added:
         case IndexStore::UnitEvent::Kind::Modified:
-          if (!shouldIgnore(evt)) {
+          if (!shouldIgnore(evt) && !ImportLimitExceeded && !SymIndex->importBudgetExceeded()) {
             registerUnit(evt.name, evt.isInitialScan, processSession);
           }
           break;
@@ -446,6 +448,10 @@ void StoreUnitRepo::onFilesChange(std::vector<UnitEventInfo> evts,
           break;
         }
       });
+    } catch (const db::WorkLimitExceeded &error) {
+      ImportLimitExceeded = true;
+      ImportFailed = true;
+      LOG_WARN_FUNC("unit import exceeded work limit: " << error.what());
     } catch (const std::exception &error) {
       ImportFailed = true;
       LOG_WARN_FUNC("unit import failed: " << error.what());
@@ -468,6 +474,11 @@ void StoreUnitRepo::onFilesChange(std::vector<UnitEventInfo> evts,
 }
 
 void StoreUnitRepo::registerUnit(StringRef unitName, bool isInitialScan, std::shared_ptr<UnitProcessingSession> processSession) {
+  if (!SymIndex->chargeImport({unitName})) {
+    ImportFailed = true;
+    if (SymIndex->importBudgetExceeded()) throw db::WorkLimitExceeded();
+    return;
+  }
   std::string Error;
   auto optModTime = IdxStore->getUnitModificationTime(unitName, Error);
   if (!optModTime) {
@@ -524,26 +535,78 @@ void StoreUnitRepo::registerUnit(StringRef unitName, bool isInitialScan, std::sh
     if (Reader.isInvalid())
       return true;
 
-    auto providerKind = getSymbolProviderKindFromIdentifer(Reader.getProviderIdentifier());
+    StringRef providerIdentifier = Reader.getProviderIdentifier();
+    if (!SymIndex->chargeImport({providerIdentifier})) return true;
+    auto providerKind = getSymbolProviderKindFromIdentifer(providerIdentifier);
     if (!providerKind)
       return true;
     SymbolProviderKind symProviderKind = providerKind.getValue();
     optIsSystem = Reader.isSystemUnit();
     unitImport.setIsSystemUnit(optIsSystem.getValue());
     unitImport.setSymbolProviderKind(symProviderKind);
-    unitImport.setTarget(Reader.getTarget());
-    StringRef WorkDir = Reader.getWorkingDirectory();
+    auto checkedCopy = [&](StringRef field, std::string &value) -> bool {
+      if (!SymIndex->chargeImport({field})) return false;
+      value = field.str();
+      return true;
+    };
+    const bool hasMainFile = Reader.hasMainFile();
+    std::string workingDirectory, mainFile, outputFile, sysrootPath, unitModule, target;
+    if (!checkedCopy(Reader.getWorkingDirectory(), workingDirectory) ||
+        !checkedCopy(hasMainFile ? Reader.getMainFilePath() : StringRef(), mainFile) ||
+        !checkedCopy(Reader.getOutputFile(), outputFile) ||
+        !checkedCopy(Reader.getSysrootPath(), sysrootPath) ||
+        !checkedCopy(Reader.getModuleName(), unitModule) ||
+        !checkedCopy(Reader.getTarget(), target)) return true;
+    StringRef WorkDir = workingDirectory;
+    unitImport.setTarget(target);
+    auto absoluteSpelling = [&](StringRef path, std::string &result) -> bool {
+      if (llvm::sys::path::is_absolute(path)) {
+        if (!SymIndex->chargeImportSize(path.size())) return false;
+        result = path.str();
+        return true;
+      }
+      if (path.empty() || !llvm::sys::path::is_absolute(WorkDir))
+        return false;
+      StringRef directory = WorkDir.rtrim("/");
+      if (path.size() == SIZE_MAX || directory.size() > SIZE_MAX - path.size() - 1 ||
+          !SymIndex->chargeImportSize(directory.size() + 1 + path.size())) return false;
+      result = directory.str();
+      result += '/';
+      result.append(path.data(), path.size());
+      return true;
+    };
+    auto resolvePath = [&](StringRef original, StringRef spelling, CanonicalFilePath &result) -> bool {
+      if (!VerifiedImport) {
+        result = CanonPathCache->getCanonicalPath(original, WorkDir);
+        return true;
+      }
+      auto resolved = CanonPathCache->getCanonicalPathChecked(spelling, [&](StringRef field) {
+        return SymIndex->chargeImport({field});
+      });
+      if (!resolved) return false;
+      result = std::move(*resolved);
+      return true;
+    };
+    std::string mainSpelling;
+    if (VerifiedImport) {
+      if (hasMainFile && !absoluteSpelling(mainFile, mainSpelling))
+        return true;
+      unitImport.setRawUnitPaths(WorkDir, mainSpelling);
+    }
     CanonicalFilePath CanonMainFile;
-    bool hasMainFile = Reader.hasMainFile();
     if (hasMainFile) {
-      CanonMainFile = CanonPathCache->getCanonicalPath(Reader.getMainFilePath(), WorkDir);
+      if (!resolvePath(mainFile, mainSpelling, CanonMainFile) ||
+          (VerifiedImport && !SymIndex->chargeImport({CanonMainFile.getPath()}))) return true;
       unitImport.setMainFile(CanonMainFile);
     }
     // We treat the output file verbatim without any canonicalization.
-    std::string OutFileIdentifier = Reader.getOutputFile();
-    unitImport.setOutFileIdentifier(OutFileIdentifier);
+    unitImport.setOutFileIdentifier(outputFile);
 
-    CanonicalFilePath CanonSysroot = CanonPathCache->getCanonicalPath(Reader.getSysrootPath(), WorkDir);
+    std::string sysrootSpelling;
+    if (VerifiedImport && !sysrootPath.empty() && !absoluteSpelling(sysrootPath, sysrootSpelling)) return true;
+    CanonicalFilePath CanonSysroot;
+    if (!resolvePath(sysrootPath, sysrootSpelling, CanonSysroot) ||
+        (VerifiedImport && !CanonSysroot.empty() && !SymIndex->chargeImport({CanonSysroot.getPath()}))) return true;
     unitImport.setSysroot(CanonSysroot);
 
     // Collect the dependency info and process them outside of the libIndexStore callback.
@@ -558,38 +621,52 @@ void StoreUnitRepo::registerUnit(StringRef unitName, bool isInitialScan, std::sh
     };
     SmallVector<UnitDependencyInfo, 16> dependencies;
     bool dependenciesComplete = Reader.foreachDependency([&](IndexUnitDependency Dep)->bool {
-      dependencies.push_back(UnitDependencyInfo{Dep.getKind(), Dep.isSystem(), Dep.getFilePath(), Dep.getName(), Dep.getModuleName()});
+      UnitDependencyInfo dependency{Dep.getKind(), Dep.isSystem(), {}, {}, {}};
+      if (!checkedCopy(Dep.getFilePath(), dependency.FilePath) ||
+          !checkedCopy(Dep.getName(), dependency.Name) ||
+          !checkedCopy(Dep.getModuleName(), dependency.ModuleName)) return false;
+      dependencies.push_back(std::move(dependency));
       return true;
     });
     if (!dependenciesComplete && VerifiedImport)
       return true;
 
     for (const UnitDependencyInfo &dep : dependencies) {
+      if (!SymIndex->chargeImport({dep.FilePath, dep.Name, dep.ModuleName})) return true;
       switch (dep.Kind) {
+        case IndexUnitDependency::DependencyKind::Unknown:
+          if (VerifiedImport) return true;
+          break;
         case IndexUnitDependency::DependencyKind::Record: {
-          CanonicalFilePath CanonPath = CanonPathCache->getCanonicalPath(dep.FilePath, WorkDir);
+          std::string rawSpelling;
+          if (VerifiedImport && !absoluteSpelling(dep.FilePath, rawSpelling))
+            return true;
+          CanonicalFilePath CanonPath;
+          if (!resolvePath(dep.FilePath, rawSpelling, CanonPath)) return true;
           if (CanonPath.empty() || dep.Name.empty()) {
             if (VerifiedImport)
               return true;
             break;
           }
 
-          if (!dep.IsSystem)
-            UserFileDepends.push_back(CanonPath);
           StringRef recordName = dep.Name;
           StringRef moduleName = dep.ModuleName;
           if (moduleName.empty()) {
             // Workaround for swift compiler not associating the module name with records of swift files.
             // FIXME: Fix this on swift compiler and remove this.
             if (StringRef(CanonPath.getPath()).endswith(".swift")) {
-              moduleName = Reader.getModuleName();
+              moduleName = unitModule;
+              if (VerifiedImport && !moduleName.empty() && !SymIndex->chargeImport({moduleName})) return true;
             }
           }
+          if (VerifiedImport && !SymIndex->chargeImport({CanonPath.getPath()})) return true;
           bool isNewProvider;
-          IDCode providerCode = unitImport.addProviderDependency(recordName, CanonPath, moduleName, dep.IsSystem, &isNewProvider);
+          IDCode providerCode = unitImport.addProviderDependency(recordName, CanonPath, moduleName, dep.IsSystem, &isNewProvider, rawSpelling, StringRef(dep.ModuleName));
+          if (!dep.IsSystem) UserFileDepends.push_back(std::move(CanonPath));
           if (!isNewProvider)
             break;
 
+          if (!SymIndex->chargeImport({recordName})) return true;
           std::string Error;
           auto Rec = StoreSymbolRecord::create(IdxStore, recordName, providerCode, symProviderKind, /*fileRefs=*/None);
           if (!Rec) {
@@ -613,19 +690,22 @@ void StoreUnitRepo::registerUnit(StringRef unitName, bool isInitialScan, std::sh
         }
 
         case IndexUnitDependency::DependencyKind::File: {
-          CanonicalFilePath CanonPath = CanonPathCache->getCanonicalPath(dep.FilePath, WorkDir);
+          std::string spelling;
+          if (VerifiedImport && !dep.FilePath.empty() && !absoluteSpelling(dep.FilePath, spelling)) return true;
+          CanonicalFilePath CanonPath;
+          if (!resolvePath(dep.FilePath, spelling, CanonPath)) return true;
           if (CanonPath.empty())
             break;
 
-          if (!dep.IsSystem)
-            UserFileDepends.push_back(CanonPath);
+          if (VerifiedImport && !SymIndex->chargeImport({CanonPath.getPath()})) return true;
           unitImport.addFileDependency(CanonPath);
+          if (!dep.IsSystem) UserFileDepends.push_back(std::move(CanonPath));
         }
       }
     }
 
     unitImport.commit();
-    StoreUnitInfoOpt = StoreUnitInfo{unitName, CanonMainFile, OutFileIdentifier, unitImport.getHasTestSymbols().getValue(), unitModTime};
+    StoreUnitInfoOpt = StoreUnitInfo{unitName, std::move(CanonMainFile), std::move(outputFile), unitImport.getHasTestSymbols().getValue(), unitModTime};
     import.commit();
     return false;
   };
@@ -696,6 +776,8 @@ void StoreUnitRepo::registerUnit(StringRef unitName, bool isInitialScan, std::sh
     StringRef WorkDir = Reader.getWorkingDirectory();
     Reader.foreachDependency([&](IndexUnitDependency Dep)->bool {
       switch (Dep.getKind()) {
+        case IndexUnitDependency::DependencyKind::Unknown:
+          break;
         case IndexUnitDependency::DependencyKind::Unit:
           if (!Dep.isSystem())
             UserUnitDepends.push_back(makeIDCodeFromString(Dep.getName()));
@@ -797,8 +879,10 @@ void StoreUnitRepo::pollForUnitChangesAndWait(bool isInitialScan) {
     std::swap(knownUnits, pollUnitsState.knownUnits);
 
     std::unordered_set<std::string> enumerated;
-    bool complete = IdxStore->foreachUnit(/*sort=*/false, [&](StringRef unitName) {
-      if (VerifiedImport && (!ExpectedUnits.count(unitName.str()) || !enumerated.insert(unitName.str()).second)) {
+    bool complete = IdxStore->foreachUnit(/*sort=*/false, [&](StringRef borrowedName) {
+      if (!SymIndex->chargeImport({borrowedName})) return false;
+      std::string unitName = borrowedName.str();
+      if (VerifiedImport && (!ExpectedUnits.count(unitName) || !enumerated.insert(unitName).second)) {
         ImportFailed = true;
         return false;
       }
@@ -821,9 +905,9 @@ void StoreUnitRepo::pollForUnitChangesAndWait(bool isInitialScan) {
 
       auto I = knownUnits.find(unitName);
       if (I != knownUnits.end() && I->getValue() != modTime) {
-        events.push_back({IndexStore::UnitEvent::Kind::Modified, unitName.str(), /*isInitialScan=*/false});
+        events.push_back({IndexStore::UnitEvent::Kind::Modified, std::move(unitName), /*isInitialScan=*/false});
       } else {
-        events.push_back({IndexStore::UnitEvent::Kind::Added, unitName.str(), isInitialScan});
+        events.push_back({IndexStore::UnitEvent::Kind::Added, std::move(unitName), isInitialScan});
       }
 
       return true;
@@ -1134,6 +1218,10 @@ bool IndexDatastoreImpl::init(IndexStoreRef idxStore,
   if (Options.readonly)
     return false;
 
+  if (Options.importBudget && !Options.verified) {
+    Error = "import budget requires verified indexing";
+    return true;
+  }
   if (Options.verified && (!Options.wait || Options.listenToUnitEvents || Options.useExplicitOutputUnits)) {
     Error = "verified import requires a synchronous full scan without unit event listening";
     return true;
@@ -1188,7 +1276,7 @@ bool IndexDatastoreImpl::init(IndexStoreRef idxStore,
   }
 
   if (Options.verified && this->UnitRepo->importFailed()) {
-    Error = IncompleteImportError;
+    Error = (this->UnitRepo->importLimitExceeded() || SymIndex->importBudgetExceeded()) ? db::WorkLimitError : IncompleteImportError;
     return true;
   }
   return false;

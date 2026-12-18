@@ -38,6 +38,8 @@ class CanonicalPathCacheImpl {
 public:
   CanonicalFilePath getCanonicalPath(StringRef Path,
                                      StringRef WorkingDir = StringRef());
+  llvm::Optional<CanonicalFilePath> resolvePath(StringRef absolutePath,
+      llvm::function_ref<bool(StringRef)> check = nullptr);
 };
 }
 
@@ -56,40 +58,45 @@ CanonicalPathCacheImpl::getCanonicalPath(StringRef Path, StringRef WorkingDir) {
     AbsPath += Path;
   }
 
+  return std::move(*resolvePath(AbsPath));
+}
+
+llvm::Optional<CanonicalFilePath> CanonicalPathCacheImpl::resolvePath(StringRef AbsPath,
+    llvm::function_ref<bool(StringRef)> check) {
+  if (AbsPath.empty()) return CanonicalFilePath();
+  if (check && (!check(AbsPath) || !llvm::sys::path::is_absolute(AbsPath))) return llvm::None;
+
+  auto materialize = [&](StringRef path) -> llvm::Optional<CanonicalFilePath> {
+    if (check && !check(path)) return llvm::None;
+    return CanonicalFilePath(CanonicalFilePathRef::getAsCanonicalPath(path));
+  };
   {
     llvm::sys::ScopedLock L(StateMtx);
     auto It = CanonPaths.find(AbsPath);
-    if (It != CanonPaths.end())
-      return It->second;
+    if (It != CanonPaths.end()) return materialize(It->second.getPath());
   }
 
+  // Platform path resolution uses its own scratch storage. Check its result
+  // before copying any bytes into the cache or the returned owning path.
   llvm::SmallString<PATH_MAX> Buffer;
-  if (llvm::sys::fs::real_path(AbsPath.c_str(), Buffer, false)) {
-    return CanonicalFilePathRef::getAsCanonicalPath(AbsPath);
-  }
+  if (llvm::sys::fs::real_path(AbsPath, Buffer, false)) return materialize(AbsPath);
   StringRef CanonPath = Buffer;
 
-  {
-    llvm::sys::ScopedLock L(StateMtx);
-    auto Pair = CanonPaths.insert(std::make_pair(AbsPath.str(), CanonicalFilePathRef()));
-    auto &It = Pair.first;
-    bool WasInserted = Pair.second;
-    if (!WasInserted)
-      return It->second;
-
-    CanonicalFilePathRef CanonPathRef;
-    if (CanonPath == It->first()) {
-      CanonPathRef = CanonicalFilePathRef::getAsCanonicalPath(It->first());
-    } else {
-      auto &Alloc = CanonPaths.getAllocator();
-      char *CopyPtr = Alloc.Allocate<char>(CanonPath.size());
-      std::uninitialized_copy(CanonPath.begin(), CanonPath.end(), CopyPtr);
-      StringRef CopyCanonPath(CopyPtr, CanonPath.size());
-      CanonPathRef = CanonicalFilePathRef::getAsCanonicalPath(CopyCanonPath);
-    }
-    It->second = CanonPathRef;
-    return CanonPathRef;
+  llvm::sys::ScopedLock L(StateMtx);
+  auto Existing = CanonPaths.find(AbsPath);
+  if (Existing != CanonPaths.end()) return materialize(Existing->second.getPath());
+  if (check && (!check(AbsPath) || (CanonPath != AbsPath && !check(CanonPath)) || !check(CanonPath)))
+    return llvm::None;
+  auto It = CanonPaths.insert(std::make_pair(AbsPath, CanonicalFilePathRef())).first;
+  if (CanonPath == It->first()) {
+    It->second = CanonicalFilePathRef::getAsCanonicalPath(It->first());
+  } else {
+    auto &Alloc = CanonPaths.getAllocator();
+    char *CopyPtr = Alloc.Allocate<char>(CanonPath.size());
+    std::uninitialized_copy(CanonPath.begin(), CanonPath.end(), CopyPtr);
+    It->second = CanonicalFilePathRef::getAsCanonicalPath(StringRef(CopyPtr, CanonPath.size()));
   }
+  return CanonicalFilePath(It->second);
 }
 
 
@@ -103,4 +110,9 @@ CanonicalPathCache::~CanonicalPathCache() {
 CanonicalFilePath
 CanonicalPathCache::getCanonicalPath(StringRef Path, StringRef WorkingDir) {
   return static_cast<CanonicalPathCacheImpl*>(Impl)->getCanonicalPath(Path, WorkingDir);
+}
+
+llvm::Optional<CanonicalFilePath> CanonicalPathCache::getCanonicalPathChecked(StringRef absolutePath,
+    llvm::function_ref<bool(StringRef)> check) {
+  return static_cast<CanonicalPathCacheImpl*>(Impl)->resolvePath(absolutePath, check);
 }

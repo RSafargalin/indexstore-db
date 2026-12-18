@@ -18,9 +18,12 @@
 #include <IndexStoreDB_Index/IndexSystemDelegate.h>
 #include <IndexStoreDB_Support/Path.h>
 #include <IndexStoreDB_Core/Symbol.h>
+#include <IndexStoreDB_Database/Database.h>
 #include <IndexStoreDB_Index/IndexStoreCXX.h>
 #include <IndexStoreDB_LLVMSupport/llvm_ADT_IntrusiveRefCntPtr.h>
+#include <IndexStoreDB_LLVMSupport/llvm_Support_ConvertUTF.h>
 #include <Block.h>
+#include <array>
 
 using namespace IndexStoreDB;
 using namespace index;
@@ -585,6 +588,16 @@ indexstoredb_release(indexstoredb_object_t obj) {
     ((ObjectBase *)obj)->Release();
 }
 
+void indexstoredb_creation_options_database_sizes(void *options, size_t initial, size_t maximum) {
+  auto *creation = static_cast<CreationOptions *>(options);
+  creation->initialDatabaseSize = initial ? llvm::Optional<size_t>(initial) : llvm::None;
+  creation->maximumDatabaseSize = maximum ? llvm::Optional<size_t>(maximum) : llvm::None;
+}
+
+bool indexstoredb_error_is_work_limit_exceeded(indexstoredb_error_t error) {
+  return static_cast<IndexStoreDBError *>(error)->message == db::WorkLimitError;
+}
+
 bool indexstoredb_error_is_incomplete_import(indexstoredb_error_t error) {
   return ((IndexStoreDBError *)error)->message == IncompleteImportError;
 }
@@ -818,3 +831,271 @@ indexstoredb_timestamp_of_unit_for_output_path(
 }
 
 ObjectBase::~ObjectBase() {}
+
+namespace {
+
+// Validate borrowed, length-bearing strings before copying them to Swift or
+// passing them to a reader that needs a NUL-terminated name.
+class RawTraversal {
+  indexstoredb_raw_budget_t &Budget;
+  indexstoredb_raw_receiver_t Receiver;
+  indexstoredb_raw_result_t Result = INDEXSTOREDB_RAW_COMPLETE;
+  // Event fields own their bytes until the receiver returns. No later native
+  // getter can overwrite an already validated field.
+  std::array<std::string, 9> Fields;
+  size_t FieldCount = 0;
+
+public:
+  RawTraversal(indexstoredb_raw_budget_t &budget, indexstoredb_raw_receiver_t receiver)
+      : Budget(budget), Receiver(receiver) {}
+
+  bool visit() {
+    if (Result != INDEXSTOREDB_RAW_COMPLETE)
+      return false;
+    if (Budget.remaining_visits == 0) {
+      Result = INDEXSTOREDB_RAW_LIMIT_EXCEEDED;
+      return false;
+    }
+    --Budget.remaining_visits;
+    return true;
+  }
+
+  bool check(StringRef value) {
+    if (Result != INDEXSTOREDB_RAW_COMPLETE)
+      return false;
+    if (value.size() > Budget.maximum_field_bytes || value.size() > Budget.remaining_string_bytes) {
+      Result = INDEXSTOREDB_RAW_LIMIT_EXCEEDED;
+      return false;
+    }
+    Budget.remaining_string_bytes -= value.size();
+    if (!value.empty()) {
+      if (!value.data()) {
+        Result = INDEXSTOREDB_RAW_INVALID_DATA;
+        return false;
+      }
+      const auto *start = reinterpret_cast<const llvm::UTF8 *>(value.data());
+      const auto *end = start + value.size();
+      if (value.find('\0') != StringRef::npos || !llvm::isLegalUTF8String(&start, end)) {
+        Result = INDEXSTOREDB_RAW_INVALID_DATA;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool field(StringRef value, indexstoredb_raw_string_t &out) {
+    if (!check(value)) return false;
+    // Reserve the receiver's byte copy as well as the native owned copy.
+    if (value.size() > Budget.remaining_string_bytes) {
+      Result = INDEXSTOREDB_RAW_LIMIT_EXCEEDED;
+      return false;
+    }
+    Budget.remaining_string_bytes -= value.size();
+    if (FieldCount == Fields.size()) return fail();
+    auto &owned = Fields[FieldCount++];
+    try {
+      if (value.empty()) owned.clear();
+      else owned.assign(value.data(), value.size());
+    } catch (const std::exception &) {
+      return fail();
+    }
+    out = {owned.data(), owned.size()};
+    return true;
+  }
+
+  bool symbol(indexstore::IndexRecordSymbol symbol, indexstoredb_raw_event_t &event) {
+    event.language = static_cast<uint32_t>(symbol.getLanguage());
+    event.symbol_kind = static_cast<uint32_t>(symbol.getKind());
+    event.symbol_subkind = static_cast<uint32_t>(symbol.getSubKind());
+    event.properties = symbol.getProperties();
+    event.related_roles = symbol.getRelatedRoles();
+    return field(symbol.getName(), event.name) && field(symbol.getUSR(), event.usr);
+  }
+
+  bool emit(const indexstoredb_raw_event_t &event) {
+    bool continued = Receiver(&event);
+    FieldCount = 0;
+    if (!continued) {
+      Result = INDEXSTOREDB_RAW_STOPPED;
+      return false;
+    }
+    return true;
+  }
+
+  bool end(indexstoredb_raw_event_kind_t kind) {
+    if (!visit()) return false;
+    indexstoredb_raw_event_t event{};
+    event.kind = kind;
+    return emit(event);
+  }
+
+  bool fail() {
+    if (Result == INDEXSTOREDB_RAW_COMPLETE)
+      Result = INDEXSTOREDB_RAW_FAILED;
+    return false;
+  }
+
+  indexstoredb_raw_result_t finish(bool completed) {
+    if (!completed) fail();
+    return Result;
+  }
+};
+
+} // namespace
+
+indexstoredb_raw_store_t indexstoredb_raw_store_create(const char *path,
+                                                       indexstoredb_indexstore_library_t library,
+                                                       indexstoredb_error_t *error) {
+  try {
+    auto *lib = static_cast<Object<IndexStoreLibraryRef> *>(library);
+    std::string message;
+    auto store = indexstore::IndexStore::create(path, lib->value, {}, message);
+    if (store)
+      return make_object(store);
+    if (error)
+      *error = new IndexStoreDBError(message);
+  } catch (const std::exception &exception) {
+    if (error)
+      *error = new IndexStoreDBError(exception.what());
+  }
+  return nullptr;
+}
+
+indexstoredb_raw_result_t indexstoredb_raw_visit_units(indexstoredb_raw_store_t store,
+                                                       indexstoredb_raw_budget_t *budget,
+                                                       indexstoredb_raw_receiver_t receiver) {
+  RawTraversal traversal(*budget, receiver);
+  try {
+    auto &raw = *static_cast<Object<indexstore::IndexStoreRef> *>(store)->value;
+    bool complete = raw.foreachUnit(/*sorted=*/false, [&](StringRef name) {
+      if (!traversal.visit()) return false;
+      indexstoredb_raw_event_t event{};
+      event.kind = INDEXSTOREDB_RAW_UNIT_BEGIN;
+      if (!traversal.field(name, event.name) || name.empty())
+        return traversal.fail();
+      std::string error;
+      indexstore::IndexUnitReader unit(raw, StringRef(event.name.data, event.name.length), error);
+      if (!unit) return traversal.fail();
+      event.has_main_file = unit.hasMainFile();
+      event.is_system = unit.isSystemUnit();
+      event.is_module = unit.isModuleUnit();
+      event.is_debug = unit.isDebugCompilation();
+      if (!traversal.field(unit.getWorkingDirectory(), event.working_directory) ||
+          !traversal.field(event.has_main_file ? unit.getMainFilePath() : StringRef(), event.path) ||
+          !traversal.field(unit.getModuleName(), event.module) ||
+          !traversal.field(unit.getTarget(), event.target) || !traversal.emit(event))
+        return false;
+      if (!unit.foreachDependency([&](indexstore::IndexUnitDependency dep) {
+        if (!traversal.visit()) return false;
+        indexstoredb_raw_event_t dependency{};
+        dependency.kind = INDEXSTOREDB_RAW_DEPENDENCY;
+        dependency.dependency_kind = dep.getRawKind();
+        dependency.is_system = dep.isSystem();
+        return traversal.field(dep.getName(), dependency.name) &&
+               traversal.field(dep.getFilePath(), dependency.path) &&
+               traversal.field(dep.getModuleName(), dependency.module) && traversal.emit(dependency);
+      }))
+        return traversal.fail();
+      return traversal.end(INDEXSTOREDB_RAW_UNIT_END);
+    });
+    return traversal.finish(complete);
+  } catch (const std::exception &) {
+    return traversal.finish(false);
+  }
+}
+
+indexstoredb_raw_result_t indexstoredb_raw_visit_record(indexstoredb_raw_store_t store,
+                                                        indexstoredb_raw_string_t recordName,
+                                                        indexstoredb_raw_budget_t *budget,
+                                                        indexstoredb_raw_receiver_t receiver) {
+  RawTraversal traversal(*budget, receiver);
+  try {
+    auto &raw = *static_cast<Object<indexstore::IndexStoreRef> *>(store)->value;
+    if (!traversal.visit()) return traversal.finish(false);
+    indexstoredb_raw_event_t begin{};
+    begin.kind = INDEXSTOREDB_RAW_RECORD_BEGIN;
+    StringRef name(recordName.data, recordName.length);
+    if (!traversal.field(name, begin.name) || name.empty() || !traversal.emit(begin))
+      return traversal.finish(false);
+    std::string error;
+    indexstore::IndexRecordReader record(raw, StringRef(begin.name.data, begin.name.length), error);
+    if (!record) return traversal.finish(false);
+    bool hasSymbols = false;
+    if (!record.foreachSymbol(/*noCache=*/true, [&](indexstore::IndexRecordSymbol symbol) {
+      if (!traversal.visit()) return false;
+      hasSymbols = true;
+      indexstoredb_raw_event_t event{};
+      event.kind = INDEXSTOREDB_RAW_SYMBOL;
+      event.roles = symbol.getRoles();
+      return traversal.symbol(symbol, event) && traversal.emit(event);
+    }))
+      return traversal.finish(false);
+    // libIndexStore omits the occurrence block of records without symbols.
+    if (hasSymbols && !record.foreachOccurrence([&](indexstore::IndexRecordOccurrence occurrence) {
+      if (!traversal.visit()) return false;
+      indexstoredb_raw_event_t event{};
+      event.kind = INDEXSTOREDB_RAW_OCCURRENCE_BEGIN;
+      event.roles = occurrence.getRoles();
+      auto position = occurrence.getLineCol();
+      event.line = position.first;
+      event.column = position.second;
+      if (!traversal.symbol(occurrence.getSymbol(), event) || !traversal.emit(event))
+        return false;
+      if (!occurrence.foreachRelation([&](indexstore::IndexSymbolRelation relation) {
+        if (!traversal.visit()) return false;
+        indexstoredb_raw_event_t value{};
+        value.kind = INDEXSTOREDB_RAW_RELATION;
+        value.roles = relation.getRoles();
+        return traversal.symbol(relation.getSymbol(), value) && traversal.emit(value);
+      }))
+        return traversal.fail();
+      return traversal.end(INDEXSTOREDB_RAW_OCCURRENCE_END);
+    }))
+      return traversal.finish(false);
+    return traversal.finish(traversal.end(INDEXSTOREDB_RAW_RECORD_END));
+  } catch (const std::exception &) {
+    return traversal.finish(false);
+  }
+}
+
+indexstoredb_raw_result_t indexstoredb_index_visit_verified_associations(indexstoredb_index_t index,
+                                                                        indexstoredb_raw_string_t canonicalPath,
+                                                                        indexstoredb_raw_budget_t *budget,
+                                                                        indexstoredb_raw_receiver_t receiver) {
+  RawTraversal traversal(*budget, receiver);
+  try {
+    auto indexSystem = static_cast<Object<std::shared_ptr<IndexSystem>> *>(index)->value;
+    StringRef path(canonicalPath.data, canonicalPath.length);
+    if (!traversal.check(path) || !path.startswith("/")) return traversal.finish(false);
+    auto ownedPath = path.str();
+    path = ownedPath;
+    bool complete = indexSystem->foreachVerifiedFileAssociation(path, [&] { return traversal.visit(); },
+        [&](StringRef value) { return traversal.check(value); },
+        [&](StringRef unit, StringRef record, StringRef rawPath, StringRef module, StringRef rawModule,
+            StringRef target, StringRef workDir, StringRef mainFile, bool isSystem) {
+      indexstoredb_raw_event_t event{};
+      event.kind = INDEXSTOREDB_RAW_ASSOCIATION;
+      event.is_system = isSystem;
+      return traversal.field(unit, event.unit_name) && traversal.field(record, event.name) &&
+             traversal.field(rawPath, event.raw_path) && traversal.field(path, event.path) &&
+             traversal.field(module, event.module) && traversal.field(rawModule, event.raw_module) && traversal.field(target, event.target) &&
+             traversal.field(workDir, event.working_directory) && traversal.field(mainFile, event.main_file) &&
+             traversal.emit(event);
+    });
+    return traversal.finish(complete);
+  } catch (const std::exception &) {
+    return traversal.finish(false);
+  }
+}
+
+void indexstoredb_creation_options_import_budget(void *options, const indexstoredb_raw_budget_t *budget) {
+  static_cast<CreationOptions *>(options)->importBudget = ImportBudget{budget->remaining_visits, budget->remaining_string_bytes, budget->maximum_field_bytes};
+}
+
+bool indexstoredb_index_remaining_import_budget(indexstoredb_index_t index, indexstoredb_raw_budget_t *budget) {
+  auto obj = static_cast<Object<std::shared_ptr<IndexSystem>> *>(index);
+  auto remaining = obj->value->remainingImportBudget();
+  if (!remaining) return false;
+  *budget = {remaining->remainingVisits, remaining->remainingStringBytes, remaining->maximumFieldBytes};
+  return true;
+}

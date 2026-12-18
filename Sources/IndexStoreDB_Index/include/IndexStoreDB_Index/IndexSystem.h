@@ -16,6 +16,7 @@
 #include <IndexStoreDB_Support/LLVM.h>
 #include <IndexStoreDB_Support/Visibility.h>
 #include <IndexStoreDB_Index/IndexStoreCXX.h>
+#include <IndexStoreDB_Index/ImportBudget.h>
 #include <IndexStoreDB_LLVMSupport/llvm_ADT_OptionSet.h>
 #include <IndexStoreDB_LLVMSupport/llvm_ADT_StringRef.h>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_Chrono.h>
@@ -55,11 +56,15 @@ struct CreationOptions {
   bool listenToUnitEvents = true;
   bool verified = false;
   Optional<std::vector<std::string>> verifiedExpectedUnitNames;
+  Optional<size_t> maximumDatabaseSize;
+  Optional<size_t> initialDatabaseSize;
+  Optional<ImportBudget> importBudget;
 };
 
 class INDEXSTOREDB_EXPORT IndexSystem {
 public:
   ~IndexSystem();
+  Optional<ImportBudget> remainingImportBudget() const;
 
   static std::shared_ptr<IndexSystem> create(StringRef StorePath,
                                              StringRef dbasePath,
@@ -111,6 +116,11 @@ public:
 
   bool foreachSymbolInFilePath(StringRef FilePath,
                                function_ref<bool(SymbolRef Symbol)> Receiver);
+
+  bool foreachVerifiedFileAssociation(StringRef filePath, function_ref<bool()> visit,
+      function_ref<bool(StringRef)> check,
+      function_ref<bool(StringRef unit, StringRef record, StringRef rawPath, StringRef module, StringRef rawModule,
+                        StringRef target, StringRef workDir, StringRef mainFile, bool isSystem)> receiver);
 
   bool foreachSymbolOccurrenceInFilePath(StringRef FilePath,
                                          function_ref<bool(SymbolOccurrenceRef Occur)> Receiver);

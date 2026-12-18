@@ -9,6 +9,7 @@ add_library(IndexStoreDB
   IndexDelegate.swift
   IndexStoreDB.swift
   IndexStoreDBError.swift
+  RawIndexStore.swift
   SymbolLocation.swift
   SymbolOccurrence.swift
   SymbolProperty.swift

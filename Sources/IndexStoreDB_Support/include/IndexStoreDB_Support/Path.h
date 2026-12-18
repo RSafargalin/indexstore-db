@@ -16,6 +16,7 @@
 #include <IndexStoreDB_Support/LLVM.h>
 #include <IndexStoreDB_Support/Visibility.h>
 #include <IndexStoreDB_LLVMSupport/llvm_ADT_SmallString.h>
+#include <IndexStoreDB_LLVMSupport/llvm_ADT_Optional.h>
 #include <IndexStoreDB_LLVMSupport/llvm_Support_Path.h>
 
 namespace IndexStoreDB {
@@ -87,6 +88,11 @@ public:
 
   CanonicalFilePath getCanonicalPath(StringRef Path,
                                      StringRef WorkingDir = StringRef());
+
+  /// Check absolute input and resolved paths before hashing or owning copies.
+  /// None means that a check refused the work; an empty path is a valid result.
+  llvm::Optional<CanonicalFilePath> getCanonicalPathChecked(StringRef absolutePath,
+      llvm::function_ref<bool(StringRef)> check);
 };
 
 } // namespace IndexStoreDB

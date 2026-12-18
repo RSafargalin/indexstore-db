@@ -458,6 +458,10 @@ indexstoredb_error_get_description(_Nonnull indexstoredb_error_t);
 INDEXSTOREDB_PUBLIC bool
 indexstoredb_error_is_incomplete_import(_Nonnull indexstoredb_error_t);
 
+INDEXSTOREDB_PUBLIC bool indexstoredb_error_is_work_limit_exceeded(_Nonnull indexstoredb_error_t);
+
+INDEXSTOREDB_PUBLIC void indexstoredb_creation_options_database_sizes(void *_Nonnull options, size_t initial, size_t maximum);
+
 /// Destroys the given error.
 INDEXSTOREDB_PUBLIC void
 indexstoredb_error_dispose(_Nullable indexstoredb_error_t);
@@ -637,6 +641,109 @@ indexstoredb_timestamp_of_unit_for_output_path(
   _Nonnull indexstoredb_index_t index,
   const char *_Nonnull unitOutputPath
 );
+
+/// Streaming access to compiler records without consulting the index database.
+/// The caller owns the lifetime and verification of the input store.
+typedef indexstoredb_object_t indexstoredb_raw_store_t;
+typedef struct {
+  const char *_Nullable data;
+  size_t length;
+} indexstoredb_raw_string_t;
+
+typedef enum {
+  INDEXSTOREDB_RAW_COMPLETE,
+  INDEXSTOREDB_RAW_STOPPED,
+  INDEXSTOREDB_RAW_FAILED,
+  INDEXSTOREDB_RAW_LIMIT_EXCEEDED,
+  INDEXSTOREDB_RAW_INVALID_DATA,
+} indexstoredb_raw_result_t;
+
+typedef enum {
+  INDEXSTOREDB_RAW_UNIT_BEGIN,
+  INDEXSTOREDB_RAW_DEPENDENCY,
+  INDEXSTOREDB_RAW_UNIT_END,
+  INDEXSTOREDB_RAW_RECORD_BEGIN,
+  INDEXSTOREDB_RAW_SYMBOL,
+  INDEXSTOREDB_RAW_OCCURRENCE_BEGIN,
+  INDEXSTOREDB_RAW_RELATION,
+  INDEXSTOREDB_RAW_OCCURRENCE_END,
+  INDEXSTOREDB_RAW_RECORD_END,
+  INDEXSTOREDB_RAW_ASSOCIATION,
+} indexstoredb_raw_event_kind_t;
+
+typedef struct {
+  uint64_t remaining_visits;
+  uint64_t remaining_string_bytes;
+  size_t maximum_field_bytes;
+} indexstoredb_raw_budget_t;
+
+// String views are valid only during the receiver. Language, kind, subkind,
+// properties and roles are the original libIndexStore numeric values.
+typedef struct {
+  indexstoredb_raw_event_kind_t kind;
+  indexstoredb_raw_string_t name;
+  indexstoredb_raw_string_t usr;
+  indexstoredb_raw_string_t path;
+  indexstoredb_raw_string_t working_directory;
+  indexstoredb_raw_string_t unit_name;
+  indexstoredb_raw_string_t raw_path;
+  indexstoredb_raw_string_t main_file;
+  indexstoredb_raw_string_t module;
+  indexstoredb_raw_string_t raw_module;
+  indexstoredb_raw_string_t target;
+  uint32_t language;
+  uint32_t symbol_kind;
+  uint32_t symbol_subkind;
+  uint32_t dependency_kind;
+  uint64_t properties;
+  uint64_t roles;
+  uint64_t related_roles;
+  uint32_t line;
+  uint32_t column;
+  bool has_main_file;
+  bool is_system;
+  bool is_module;
+  bool is_debug;
+} indexstoredb_raw_event_t;
+
+typedef bool (^indexstoredb_raw_receiver_t)(const indexstoredb_raw_event_t *_Nonnull);
+
+INDEXSTOREDB_PUBLIC _Nullable indexstoredb_raw_store_t
+indexstoredb_raw_store_create(const char *_Nonnull path,
+                             _Nonnull indexstoredb_indexstore_library_t library,
+                             indexstoredb_error_t _Nullable *_Nullable error);
+
+/// Visit units and their dependencies, including units with no dependencies.
+/// A completed unit has a UNIT_END event. Budget consumption is cumulative.
+INDEXSTOREDB_PUBLIC indexstoredb_raw_result_t
+indexstoredb_raw_visit_units(_Nonnull indexstoredb_raw_store_t store,
+                             indexstoredb_raw_budget_t *_Nonnull budget,
+                             _Nonnull indexstoredb_raw_receiver_t receiver);
+
+/// Visit one record's symbol block and occurrences, including relation events.
+/// A successful empty record produces RECORD_BEGIN and RECORD_END. On any
+/// result except COMPLETE, the caller must discard incomplete observations.
+INDEXSTOREDB_PUBLIC indexstoredb_raw_result_t
+indexstoredb_raw_visit_record(_Nonnull indexstoredb_raw_store_t store,
+                              indexstoredb_raw_string_t record_name,
+                              indexstoredb_raw_budget_t *_Nonnull budget,
+                              _Nonnull indexstoredb_raw_receiver_t receiver);
+
+/// Enumerate exactly recorded verified DB associations for a checked
+/// canonical path, including distinct raw spellings. Compare this evidence
+/// with independently traversed raw units before asserting completeness.
+INDEXSTOREDB_PUBLIC indexstoredb_raw_result_t
+indexstoredb_index_visit_verified_associations(_Nonnull indexstoredb_index_t index,
+                                               indexstoredb_raw_string_t canonical_path,
+                                               indexstoredb_raw_budget_t *_Nonnull budget,
+                                               _Nonnull indexstoredb_raw_receiver_t receiver);
+
+/// Limit the observable work of synchronous verified import. The returned
+/// remaining budget excludes any independent raw-store visits by the caller.
+INDEXSTOREDB_PUBLIC void
+indexstoredb_creation_options_import_budget(void *_Nonnull options, const indexstoredb_raw_budget_t *_Nonnull budget);
+INDEXSTOREDB_PUBLIC bool
+indexstoredb_index_remaining_import_budget(_Nonnull indexstoredb_index_t index, indexstoredb_raw_budget_t *_Nonnull budget);
 
 INDEXSTOREDB_END_DECLS
 

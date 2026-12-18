@@ -18,12 +18,15 @@ import Foundation
 public enum IndexStoreDBError: Error {
   case create(String)
   case incompleteImport
+  case workLimitExceeded
   case loadIndexStore(String)
 }
 
 extension IndexStoreDBError: LocalizedError {
   public var errorDescription: String? {
     switch self {
+    case .workLimitExceeded:
+      return "index store work limit exceeded"
     case .incompleteImport:
       return "incomplete index store import"
     case .create(let msg):

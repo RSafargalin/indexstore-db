@@ -858,5 +858,1025 @@ final class VerifiedIndexTests: XCTestCase {
       XCTAssertThrowsError(try open(root, workspace, database: "bad-symbols", library: symbols))
     }
   }
+  func testRawReaderPreservesUnknownCodesAndRejectsMalformedNativeStrings() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("raw.c")
+      try "struct Known { int x; };".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "raw.o", root: root, workspace: workspace)
+      let record = Data(try XCTUnwrap(records(root).first).lastPathComponent.utf8)
+      let store = root.appendingPathComponent("store").path
+      let unknown = try failingLibrary(root, toolchain: workspace, name: "unknown-symbol", implementation: """
+        unsigned indexstore_symbol_get_language(void *symbol) { return 271; }
+        unsigned indexstore_symbol_get_kind(void *symbol) { return 272; }
+        """)
+      let raw = try RawIndexStore(storePath: store, library: unknown)
+      var budget = RawIndexStoreBudget(visits: 10_000, stringBytes: 1_000_000)
+      var observed = 0
+      XCTAssertEqual(raw.visitRecord(named: record, budget: &budget) { event in
+        if event.kind == .symbol || event.kind == .occurrenceBegin {
+          observed += 1
+          XCTAssertEqual(event.language, 271)
+          XCTAssertEqual(event.symbolKind, 272)
+        }
+        return true
+      }, .complete)
+      XCTAssertGreaterThan(observed, 0)
+      for (label, bytes) in [("invalid-utf8", "{(char)0xff}"), ("embedded-nul", "{0}"), ("null-carrier", "{1}")] {
+        let malformed = try failingLibrary(root, toolchain: workspace, name: label, implementation: """
+          typedef struct { const char *data; size_t length; } StringRef;
+          StringRef indexstore_symbol_get_usr(void *symbol) {
+            static const char value[] = \(bytes);
+            return (StringRef){\(label == "null-carrier" ? "NULL" : "value"), 1};
+          }
+          """)
+        let invalid = try RawIndexStore(storePath: store, library: malformed)
+        XCTAssertEqual(invalid.visitRecord(named: record, budget: &budget) { event in
+          XCTAssertNotEqual(event.kind, .symbol)
+          XCTAssertNotEqual(event.kind, .recordEnd)
+          return true
+        }, .invalidData)
+        XCTAssertThrowsError(try open(root, workspace, database: "import-" + label, library: malformed)) {
+          guard case IndexStoreDBError.incompleteImport = $0 else { return XCTFail("unexpected error: \($0)") }
+        }
+      }
+    }
+  }
+
+  func testRelativeRawPathsUseUnitWorkingDirectory() throws {
+    try withStore { root, workspace in
+      let directory = root.appendingPathComponent("sources")
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      let source = directory.appendingPathComponent("File.c")
+      try "struct RelativeType { int x; };".write(to: source, atomically: true, encoding: .utf8)
+      let process = Process()
+      process.executableURL = workspace.clang
+      process.currentDirectoryURL = directory
+      process.arguments = ["-c", "File.c", "-index-store-path", root.appendingPathComponent("store").path,
+                           "-o", root.appendingPathComponent("relative.o").path]
+      try process.run()
+      process.waitUntilExit()
+      XCTAssertEqual(process.terminationStatus, 0)
+      let relative = try failingLibrary(root, toolchain: workspace, name: "relative-path", implementation: """
+        typedef struct { const char *data; size_t length; } StringRef;
+        StringRef indexstore_unit_reader_get_main_file(void *unit) { return (StringRef){"File.c", 6}; }
+        StringRef indexstore_unit_dependency_get_filepath(void *dep) { return (StringRef){"File.c", 6}; }
+        """)
+      let raw = try RawIndexStore(storePath: root.appendingPathComponent("store").path, library: relative)
+      var budget = RawIndexStoreBudget(visits: 10_000, stringBytes: 1_000_000)
+      var spelling = Data()
+      XCTAssertEqual(raw.visitUnits(budget: &budget) { event in
+        if event.kind == .unitBegin {
+          XCTAssertEqual(event.path, Data("File.c".utf8))
+          spelling = event.workingDirectory + Data("/File.c".utf8)
+        }
+        return true
+      }, .complete)
+      XCTAssertFalse(spelling.isEmpty)
+      let index = try open(root, workspace, database: "relative", library: relative)
+      let canonical = try XCTUnwrap(realpath(source.path, nil))
+      defer { free(canonical) }
+      var count = 0
+      XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: String(cString: canonical), budget: &budget) { event in
+        XCTAssertEqual(event.rawPath, spelling)
+        XCTAssertEqual(event.mainFile, spelling)
+        count += 1
+        return true
+      }, .complete)
+      XCTAssertGreaterThan(count, 0)
+      let invalid = try failingLibrary(root, toolchain: workspace, name: "missing-workdir", implementation: """
+        typedef struct { const char *data; size_t length; } StringRef;
+        StringRef indexstore_unit_reader_get_working_dir(void *unit) { return (StringRef){"", 0}; }
+        StringRef indexstore_unit_dependency_get_filepath(void *dep) { return (StringRef){"File.c", 6}; }
+        """)
+      XCTAssertThrowsError(try open(root, workspace, database: "missing-workdir", library: invalid)) { error in
+        guard case IndexStoreDBError.incompleteImport = error else { return XCTFail("unexpected error: \(error)") }
+      }
+    }
+  }
+
+  func testActualImportPreservesRawModuleAndRejectsFallbackConflict() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("raw.c")
+      try "struct Example { int x; };".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "raw.o", root: root, workspace: workspace)
+      let first = root.appendingPathComponent("A.swift"), second = root.appendingPathComponent("B.swift")
+      try FileManager.default.copyItem(at: source, to: first)
+      try FileManager.default.copyItem(at: source, to: second)
+      let canonicalA = try XCTUnwrap(realpath(first.path, nil)), canonicalB = try XCTUnwrap(realpath(second.path, nil))
+      defer { free(canonicalA); free(canonicalB) }
+      let pathA = String(cString: canonicalA), pathB = String(cString: canonicalB)
+      func library(_ label: String, repeatedPath: String) throws -> IndexStoreLibrary {
+        try failingLibrary(root, toolchain: workspace, name: label, implementation: """
+          #include <string.h>
+          typedef struct { const char *data; size_t length; } StringRef;
+          static int member;
+          static StringRef value(const char *text) { return (StringRef){text, strlen(text)}; }
+          StringRef indexstore_unit_reader_get_working_dir(void *unit) { return value("\(root.path)"); }
+          StringRef indexstore_unit_reader_get_module_name(void *unit) { return value("Fixture"); }
+          StringRef indexstore_unit_dependency_get_modulename(void *dep) { return value(member == 0 ? "" : "Fixture"); }
+          StringRef indexstore_unit_dependency_get_filepath(void *dep) {
+            return value(member == 0 ? "A.swift" : member == 1 ? "\(repeatedPath)" : "B.swift");
+          }
+          struct State { void *context; bool (*apply)(void *, void *); };
+          static bool duplicate(void *context, void *dep) {
+            struct State *state = context;
+            for (member = 0; member < 3; member++) if (!state->apply(state->context, dep)) return false;
+            return true;
+          }
+          bool indexstore_unit_reader_dependencies_apply_f(void *reader, void *context, bool (*apply)(void *, void *)) {
+            typedef bool (*Fn)(void *, void *, bool (*)(void *, void *));
+            Fn real = (Fn)real_symbol("indexstore_unit_reader_dependencies_apply_f");
+            struct State state = { context, apply };
+            return real(reader, &state, duplicate);
+          }
+          """)
+      }
+      let aliases = try library("raw-aliases", repeatedPath: "./A.swift")
+      var recordName = ""
+      do {
+        let idx = try open(root, workspace, library: aliases)
+        var budget = RawIndexStoreBudget(visits: 1_000, stringBytes: 1_000_000)
+        var modules = Set<Data>(), spellings = Set<Data>()
+        XCTAssertEqual(idx.visitVerifiedFileAssociations(canonicalPath: pathA, budget: &budget) { event in
+          XCTAssertEqual(event.module, Data("Fixture".utf8))
+          modules.insert(event.rawModule)
+          spellings.insert(event.rawPath)
+          recordName = String(decoding: event.name, as: UTF8.self)
+          return true
+        }, .complete)
+        XCTAssertEqual(modules, [Data(), Data("Fixture".utf8)])
+        XCTAssertEqual(spellings.count, 2)
+        XCTAssertTrue(idx.symbolOccurrences(inFilePath: pathA).allSatisfy { $0.location.path == pathA })
+        XCTAssertFalse(idx.symbolOccurrences(inFilePath: pathB).isEmpty)
+      }
+      XCTAssertFalse(recordName.isEmpty)
+      let conflict = try library("raw-module-conflict", repeatedPath: "A.swift")
+      XCTAssertThrowsError(try open(root, workspace, database: "conflicting", library: conflict)) {
+        guard case IndexStoreDBError.incompleteImport = $0 else { return XCTFail("unexpected error: \($0)") }
+      }
+      XCTAssertTrue(removeProviderFile(try savedDatabase(root, name: "db").path, recordName, pathA))
+      let reopened = try open(root, workspace, readonly: true, library: aliases)
+      XCTAssertFalse(reopened.forEachSymbol(inFilePath: pathA) { _ in XCTFail("lost edge"); return true })
+      XCTAssertFalse(reopened.forEachSymbolOccurrence(inFilePath: pathA) { _ in XCTFail("lost edge"); return true })
+      var budget = RawIndexStoreBudget(visits: 1_000, stringBytes: 1_000_000)
+      XCTAssertEqual(reopened.visitVerifiedFileAssociations(canonicalPath: pathA, budget: &budget) { _ in
+        XCTFail("lost edge"); return true
+      }, .failed)
+      XCTAssertEqual(reopened.visitVerifiedFileAssociations(canonicalPath: pathB, budget: &budget) { _ in true }, .complete)
+      XCTAssertFalse(reopened.symbolOccurrences(inFilePath: pathB).isEmpty)
+    }
+  }
+
+  func testImportChargesConstructedPathsAndRecordOpenBeforeWork() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("raw.c")
+      try "struct Example { int x; };".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "raw.o", root: root, workspace: workspace)
+      let names = try storeUnits(root).map(\.lastPathComponent)
+      let marker = root.appendingPathComponent("opened-record")
+      let longDirectory = "/" + String(repeating: "d", count: 119)
+      func library(_ label: String, directory: String, repeats: Int) throws -> IndexStoreLibrary {
+        try failingLibrary(root, toolchain: workspace, name: label, implementation: """
+          #include <stdio.h>
+          #include <string.h>
+          typedef struct { const char *data; size_t length; } StringRef;
+          static StringRef value(const char *text) { return (StringRef){text, strlen(text)}; }
+          StringRef indexstore_unit_reader_get_working_dir(void *unit) { return value("\(directory)"); }
+          StringRef indexstore_unit_reader_get_main_file(void *unit) { return value("FileName.c"); }
+          StringRef indexstore_unit_reader_get_output_file(void *unit) { return value("x.o"); }
+          StringRef indexstore_unit_reader_get_sysroot_path(void *unit) { return value(""); }
+          StringRef indexstore_unit_dependency_get_filepath(void *dep) { return value("FileName.c"); }
+          struct State { void *context; bool (*apply)(void *, void *); };
+          static bool multiply(void *context, void *dep) {
+            struct State *state = context;
+            for (int i = 0; i < \(repeats); i++) if (!state->apply(state->context, dep)) return false;
+            return true;
+          }
+          bool indexstore_unit_reader_dependencies_apply_f(void *reader, void *context, bool (*apply)(void *, void *)) {
+            typedef bool (*Fn)(void *, void *, bool (*)(void *, void *));
+            Fn real = (Fn)real_symbol("indexstore_unit_reader_dependencies_apply_f");
+            struct State state = { context, apply };
+            return real(reader, &state, multiply);
+          }
+          void *indexstore_record_reader_create(void *store, const char *record, void **error) {
+            FILE *file = fopen("\(marker.path)", "a");
+            if (file) { fputs("1", file); fclose(file); }
+            typedef void *(*Fn)(void *, const char *, void **);
+            return ((Fn)real_symbol("indexstore_record_reader_create"))(store, record, error);
+          }
+          """)
+      }
+      func bounded(_ name: String, _ library: IndexStoreLibrary, _ budget: RawIndexStoreBudget) throws -> IndexStoreDB {
+        try IndexStoreDB(storePath: root.appendingPathComponent("store").path,
+          databasePath: root.appendingPathComponent(name).path, library: library,
+          waitUntilDoneInitializing: true, listenToUnitEvents: false, verified: true,
+          verifiedUnitNames: names, importBudget: budget)
+      }
+      let long = try library("long", directory: longDirectory, repeats: 1)
+      XCTAssertThrowsError(try bounded("length-limit", long, .init(visits: 1000, stringBytes: 100_000, maximumFieldBytes: 128))) {
+        guard case IndexStoreDBError.workLimitExceeded = $0 else { return XCTFail("unexpected error: \($0)") }
+      }
+      XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+      let many = try library("many", directory: longDirectory, repeats: 12)
+      let budget = RawIndexStoreBudget(visits: 100_000, stringBytes: 100_000)
+      let one = try bounded("one", long, budget)
+      let repeated = try bounded("many", many, budget)
+      let singleRemaining = try XCTUnwrap(one.remainingImportBudget).remainingStringBytes
+      let manyRemaining = try XCTUnwrap(repeated.remainingImportBudget).remainingStringBytes
+      XCTAssertGreaterThanOrEqual(singleRemaining - manyRemaining, 11 * 131)
+      XCTAssertThrowsError(try bounded("aggregate-limit", many,
+        .init(visits: 100_000, stringBytes: budget.remainingStringBytes - manyRemaining - 1))) {
+        guard case IndexStoreDBError.workLimitExceeded = $0 else { return XCTFail("unexpected error: \($0)") }
+      }
+      try FileManager.default.removeItem(at: marker)
+      let short = try library("short", directory: root.path, repeats: 1)
+      XCTAssertThrowsError(try bounded("record-before-open", short, .init(visits: 22, stringBytes: 100_000))) {
+        guard case IndexStoreDBError.workLimitExceeded = $0 else { return XCTFail("unexpected error: \($0)") }
+      }
+      XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+      XCTAssertThrowsError(try bounded("record-open", short, .init(visits: 23, stringBytes: 100_000))) {
+        guard case IndexStoreDBError.workLimitExceeded = $0 else { return XCTFail("unexpected error: \($0)") }
+      }
+      XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "1")
+    }
+  }
+
+  private func repeatedSwiftDependencies(_ root: URL, workspace: Toolchain,
+                                         count: Int, moduleSize: Int) throws -> IndexStoreLibrary {
+    try failingLibrary(root, toolchain: workspace, name: "repeated-swift-\(count)-\(moduleSize)", implementation: """
+      #include <stdio.h>
+      #include <string.h>
+      typedef struct { const char *data; size_t length; } StringRef;
+      static int member;
+      static char module[\(moduleSize)];
+      static char path[64];
+      StringRef indexstore_unit_reader_get_module_name(void *unit) {
+        memset(module, 'M', sizeof(module));
+        return (StringRef){module, sizeof(module)};
+      }
+      StringRef indexstore_unit_dependency_get_modulename(void *dep) { return (StringRef){"", 0}; }
+      StringRef indexstore_unit_dependency_get_filepath(void *dep) {
+        snprintf(path, sizeof(path), "Alias%d.swift", member);
+        return (StringRef){path, strlen(path)};
+      }
+      StringRef indexstore_unit_reader_get_working_dir(void *unit) {
+        static const char directory[] = "\(root.path)";
+        return (StringRef){directory, sizeof(directory) - 1};
+      }
+      struct State { void *context; bool (*apply)(void *, void *); };
+      static bool repeat(void *context, void *dep) {
+        struct State *state = context;
+        for (member = 0; member < \(count); member++)
+          if (!state->apply(state->context, dep)) return false;
+        return true;
+      }
+      bool indexstore_unit_reader_dependencies_apply_f(void *reader, void *context, bool (*apply)(void *, void *)) {
+        typedef bool (*Fn)(void *, void *, bool (*)(void *, void *));
+        Fn real = (Fn)real_symbol("indexstore_unit_reader_dependencies_apply_f");
+        struct State state = { context, apply };
+        return real(reader, &state, repeat);
+      }
+      """)
+  }
+
+  func testRepeatedSwiftFallbackModuleConsumesImportBudget() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("raw.c")
+      try "struct Example { int x; };".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "raw.o", root: root, workspace: workspace)
+      let count = 64, moduleSize = 16384
+      for i in 0..<count {
+        try FileManager.default.copyItem(at: source, to: root.appendingPathComponent("Alias\(i).swift"))
+      }
+      let library = try repeatedSwiftDependencies(root, workspace: workspace, count: count, moduleSize: moduleSize)
+      let names = try storeUnits(root).map(\.lastPathComponent)
+      func bounded(_ name: String, _ bytes: UInt64) throws -> IndexStoreDB {
+        try IndexStoreDB(storePath: root.appendingPathComponent("store").path,
+          databasePath: root.appendingPathComponent(name).path, library: library,
+          waitUntilDoneInitializing: true, listenToUnitEvents: false, verified: true,
+          verifiedUnitNames: names, importBudget: .init(visits: 100_000, stringBytes: bytes))
+      }
+      XCTAssertThrowsError(try bounded("fallback-budget", 200_000)) {
+        guard case IndexStoreDBError.workLimitExceeded = $0 else { return XCTFail("unexpected error: \($0)") }
+      }
+      let total: UInt64 = 5_000_000
+      let index = try bounded("fallback-complete", total)
+      let remaining = try XCTUnwrap(index.remainingImportBudget).remainingStringBytes
+      XCTAssertGreaterThanOrEqual(total - remaining, UInt64(count * moduleSize))
+      let expectedModule = Data(repeating: 77, count: moduleSize)
+      for i in [0, count - 1] {
+        let source = root.appendingPathComponent("Alias\(i).swift")
+        let path = try XCTUnwrap(realpath(source.path, nil))
+        defer { free(path) }
+        var budget = RawIndexStoreBudget(visits: 1_000, stringBytes: 1_000_000)
+        var matches = 0
+        XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: String(cString: path), budget: &budget) { event in
+          XCTAssertEqual(event.module, expectedModule)
+          XCTAssertTrue(event.rawModule.isEmpty)
+          matches += 1
+          return true
+        }, .complete)
+        XCTAssertEqual(matches, 1)
+      }
+    }
+  }
+
+  func testCanonicalSymlinkResultIsChargedBeforeCacheAndReturn() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("raw.c")
+      try "struct Example { int x; };".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "raw.o", root: root, workspace: workspace)
+      let count = 32
+      let shortTarget = root.appendingPathComponent("Short.swift")
+      try FileManager.default.copyItem(at: source, to: shortTarget)
+      var longDirectory = root
+      for i in 0..<6 {
+        longDirectory.appendPathComponent(String(repeating: "d", count: 100) + "\(i)")
+      }
+      try FileManager.default.createDirectory(at: longDirectory, withIntermediateDirectories: true)
+      let longTarget = longDirectory.appendingPathComponent("Long.swift")
+      try FileManager.default.copyItem(at: source, to: longTarget)
+      let resolvedLong = try XCTUnwrap(realpath(longTarget.path, nil))
+      defer { free(resolvedLong) }
+      let canonicalLong = String(cString: resolvedLong)
+      XCTAssertGreaterThan(canonicalLong.utf8.count, 256)
+      func setLinks(to target: URL) throws {
+        for i in 0..<count {
+          let alias = root.appendingPathComponent("Alias\(i).swift")
+          if FileManager.default.fileExists(atPath: alias.path) { try FileManager.default.removeItem(at: alias) }
+          try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: target)
+        }
+      }
+      let library = try repeatedSwiftDependencies(root, workspace: workspace, count: count, moduleSize: 7)
+      let names = try storeUnits(root).map(\.lastPathComponent)
+      func bounded(_ name: String, _ bytes: UInt64, _ field: Int) throws -> IndexStoreDB {
+        try IndexStoreDB(storePath: root.appendingPathComponent("store").path,
+          databasePath: root.appendingPathComponent(name).path, library: library,
+          waitUntilDoneInitializing: true, listenToUnitEvents: false, verified: true,
+          verifiedUnitNames: names, importBudget: .init(visits: 100_000, stringBytes: bytes, maximumFieldBytes: field))
+      }
+      let total: UInt64 = 1_000_000
+      try setLinks(to: shortTarget)
+      let short = try bounded("short-links", total, 256)
+      let shortCost = total - (try XCTUnwrap(short.remainingImportBudget).remainingStringBytes)
+      try setLinks(to: longTarget)
+      XCTAssertThrowsError(try bounded("long-field-limit", total, 256)) {
+        guard case IndexStoreDBError.workLimitExceeded = $0 else { return XCTFail("unexpected error: \($0)") }
+      }
+      XCTAssertThrowsError(try bounded("long-aggregate-limit", shortCost + 4096, 4096)) {
+        guard case IndexStoreDBError.workLimitExceeded = $0 else { return XCTFail("unexpected error: \($0)") }
+      }
+      let long = try bounded("long-links", total, 4096)
+      let longCost = total - (try XCTUnwrap(long.remainingImportBudget).remainingStringBytes)
+      XCTAssertGreaterThanOrEqual(longCost, UInt64(count * canonicalLong.utf8.count))
+      var budget = RawIndexStoreBudget(visits: 10_000, stringBytes: 1_000_000)
+      var spellings = Set<Data>()
+      XCTAssertEqual(long.visitVerifiedFileAssociations(canonicalPath: canonicalLong, budget: &budget) {
+        XCTAssertEqual($0.path, Data(canonicalLong.utf8))
+        spellings.insert($0.rawPath)
+        return true
+      }, .complete)
+      XCTAssertEqual(spellings.count, count)
+    }
+  }
+
+  func testVerifiedImportUsesTheSameCarrierItValidated() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("raw.c")
+      try "struct Example { int x; };".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "raw.o", root: root, workspace: workspace)
+      let implementation = """
+        #include <string.h>
+        #include <stdint.h>
+        typedef struct { const char *data; size_t length; } StringRef;
+        static char scratch[2048];
+        static StringRef value(const char *text) {
+          size_t length = strlen(text);
+          memcpy(scratch, text, length);
+          return (StringRef){scratch, length};
+        }
+        typedef bool (*Apply)(void *, StringRef);
+        struct State { void *context; Apply callback; };
+        static bool borrowedUnit(void *context, StringRef unit) {
+          struct State *state = context;
+          memcpy(scratch, unit.data, unit.length);
+          return state->callback(state->context, (StringRef){scratch, unit.length});
+        }
+        bool indexstore_store_units_apply_f(void *store, unsigned sorted, void *context, Apply apply) {
+          typedef bool (*Fn)(void *, unsigned, void *, Apply);
+          struct State state = { context, apply };
+          return ((Fn)real_symbol("indexstore_store_units_apply_f"))(store, sorted, &state, borrowedUnit);
+        }
+        bool indexstore_store_get_unit_modification_time(void *store, const char *name,
+            int64_t *seconds, int64_t *nanoseconds, void **error) {
+          typedef bool (*Fn)(void *, const char *, int64_t *, int64_t *, void **);
+          bool result = ((Fn)real_symbol("indexstore_store_get_unit_modification_time"))(store, name, seconds, nanoseconds, error);
+          memset(scratch, '!', sizeof(scratch));
+          return result;
+        }
+        #define ONCE(name, first) StringRef name(void *obj) { static int calls; \\
+          return calls++ == 0 ? value(first) : (StringRef){NULL, 1}; }
+        ONCE(indexstore_unit_reader_get_working_dir, "\(root.path)")
+        ONCE(indexstore_unit_reader_get_main_file, "raw.c")
+        ONCE(indexstore_unit_reader_get_output_file, "raw.o")
+        ONCE(indexstore_unit_reader_get_sysroot_path, "")
+        ONCE(indexstore_unit_reader_get_module_name, "UnitModule")
+        ONCE(indexstore_unit_dependency_get_filepath, "raw.c")
+        ONCE(indexstore_unit_dependency_get_modulename, "RecordModule")
+        StringRef indexstore_unit_reader_get_target(void *obj) {
+          static int calls;
+          static char huge[8192];
+          memset(huge, 'X', sizeof(huge));
+          return calls++ == 0 ? value("FirstTarget") : (StringRef){huge, sizeof(huge)};
+        }
+        StringRef indexstore_unit_dependency_get_name(void *dep) {
+          static int calls;
+          typedef StringRef (*Fn)(void *);
+          return calls++ == 0 ? ((Fn)real_symbol("indexstore_unit_dependency_get_name"))(dep) : (StringRef){NULL, 1};
+        }
+        """
+      let rawLibrary = try failingLibrary(root, toolchain: workspace, name: "raw-changing-getters", implementation: implementation)
+      let raw = try RawIndexStore(storePath: root.appendingPathComponent("store").path, library: rawLibrary)
+      let unit = try XCTUnwrap(storeUnits(root).first).lastPathComponent
+      let record = try XCTUnwrap(records(root).first).lastPathComponent
+      var rawBudget = RawIndexStoreBudget(visits: 1_000, stringBytes: 1_000_000, maximumFieldBytes: 1024)
+      var units = 0, dependencies = 0
+      XCTAssertEqual(raw.visitUnits(budget: &rawBudget) { event in
+        if event.kind == .unitBegin {
+          XCTAssertEqual(event.name, Data(unit.utf8))
+          XCTAssertEqual(event.workingDirectory, Data(root.path.utf8))
+          XCTAssertEqual(event.path, Data("raw.c".utf8))
+          XCTAssertEqual(event.module, Data("UnitModule".utf8))
+          XCTAssertEqual(event.target, Data("FirstTarget".utf8))
+          units += 1
+        } else if event.kind == .dependency {
+          XCTAssertEqual(event.name, Data(record.utf8))
+          XCTAssertEqual(event.path, Data("raw.c".utf8))
+          XCTAssertEqual(event.module, Data("RecordModule".utf8))
+          dependencies += 1
+        }
+        return true
+      }, .complete)
+      XCTAssertEqual(units, 1)
+      XCTAssertEqual(dependencies, 1)
+      let poisoned = try failingLibrary(root, toolchain: workspace, name: "changing-getters", implementation: implementation)
+      let index = try IndexStoreDB(storePath: root.appendingPathComponent("store").path,
+        databasePath: root.appendingPathComponent("captured-fields").path, library: poisoned,
+        waitUntilDoneInitializing: true, listenToUnitEvents: false, verified: true,
+        verifiedUnitNames: try storeUnits(root).map(\.lastPathComponent),
+        importBudget: .init(visits: 1_000, stringBytes: 1_000_000, maximumFieldBytes: 1024))
+      let canonical = try XCTUnwrap(realpath(source.path, nil))
+      defer { free(canonical) }
+      let path = String(cString: canonical)
+      var budget = RawIndexStoreBudget(visits: 1000, stringBytes: 1_000_000, maximumFieldBytes: 1024)
+      var count = 0
+      XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &budget) { event in
+        XCTAssertEqual(event.unitName, Data(unit.utf8))
+        XCTAssertEqual(event.target, Data("FirstTarget".utf8))
+        XCTAssertEqual(event.module, Data("RecordModule".utf8))
+        XCTAssertEqual(event.rawModule, Data("RecordModule".utf8))
+        XCTAssertEqual(event.rawPath, Data(source.path.utf8))
+        XCTAssertEqual(event.mainFile, Data(source.path.utf8))
+        count += 1
+        return true
+      }, .complete)
+      XCTAssertEqual(count, 1)
+    }
+  }
+
+  func testRawAndVerifiedSymbolsOwnValidatedNativeFields() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("scratch.cpp")
+      try "struct Base {}; struct Derived : Base {};".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "scratch.o", root: root, workspace: workspace)
+      let record = Data(try XCTUnwrap(records(root).first).lastPathComponent.utf8)
+      let store = root.appendingPathComponent("store").path
+      func library(_ label: String, malformed: Bool) throws -> IndexStoreLibrary {
+        try failingLibrary(root, toolchain: workspace, name: label, implementation: """
+          #include <string.h>
+          typedef struct { const char *data; size_t length; } StringRef;
+          static char scratch[5];
+          StringRef indexstore_symbol_get_name(void *symbol) {
+            memcpy(scratch, "bravo", 5);
+            return (StringRef){scratch, 5};
+          }
+          StringRef indexstore_symbol_get_usr(void *symbol) {
+            memcpy(scratch, "alpha", 5);
+            if (\(malformed ? 1 : 0)) scratch[0] = (char)0xff;
+            return (StringRef){scratch, 5};
+          }
+          """)
+      }
+      let shared = try library("symbol-scratch", malformed: false)
+      let raw = try RawIndexStore(storePath: store, library: shared)
+      var budget = RawIndexStoreBudget(visits: 100_000, stringBytes: 1_000_000)
+      var symbols = 0, occurrences = 0, relations = 0
+      XCTAssertEqual(raw.visitRecord(named: record, budget: &budget) { event in
+        switch event.kind {
+        case .symbol: symbols += 1
+        case .occurrenceBegin: occurrences += 1
+        case .relation: relations += 1
+        default: return true
+        }
+        XCTAssertEqual(event.name, Data("bravo".utf8))
+        XCTAssertEqual(event.usr, Data("alpha".utf8))
+        return true
+      }, .complete)
+      XCTAssertGreaterThan(symbols, 0)
+      XCTAssertGreaterThan(occurrences, 0)
+      XCTAssertGreaterThan(relations, 0)
+      let index = try open(root, workspace, database: "symbols-captured", library: shared)
+      XCTAssertEqual(Set(index.allSymbolNames()), ["bravo"])
+      let canonical = try XCTUnwrap(realpath(source.path, nil))
+      defer { free(canonical) }
+      var count = 0
+      XCTAssertTrue(index.forEachSymbolOccurrence(inFilePath: String(cString: canonical)) { occurrence in
+        XCTAssertEqual(occurrence.symbol.name, "bravo")
+        XCTAssertEqual(occurrence.symbol.usr, "alpha")
+        for relation in occurrence.relations {
+          XCTAssertEqual(relation.symbol.name, "bravo")
+          XCTAssertEqual(relation.symbol.usr, "alpha")
+        }
+        count += 1
+        return true
+      })
+      XCTAssertGreaterThan(count, 0)
+      let malformed = try library("invalid-symbol-scratch", malformed: true)
+      let invalid = try RawIndexStore(storePath: store, library: malformed)
+      XCTAssertEqual(invalid.visitRecord(named: record, budget: &budget) { event in
+        XCTAssertNotEqual(event.kind, .symbol)
+        XCTAssertNotEqual(event.kind, .recordEnd)
+        return true
+      }, .invalidData)
+      XCTAssertThrowsError(try open(root, workspace, database: "invalid-scratch-import", library: malformed)) {
+        guard case IndexStoreDBError.incompleteImport = $0 else { return XCTFail("unexpected error: \($0)") }
+      }
+    }
+  }
+
 #endif
+  func testFileTraversalVisitsAllHeaderProvidersAndRawCensus() throws {
+    try withStore { root, workspace in
+      let header = root.appendingPathComponent("Shared.h")
+      try """
+      #if FIRST
+      struct FirstType { int value; };
+      #else
+      struct SecondType { int value; };
+      #endif
+      """.write(to: header, atomically: true, encoding: .utf8)
+      let first = root.appendingPathComponent("first.c")
+      let second = root.appendingPathComponent("second.c")
+      try "#include \"Shared.h\"\nstruct FirstType first;\n".write(to: first, atomically: true, encoding: .utf8)
+      try "#include \"Shared.h\"\nstruct SecondType second;\n".write(to: second, atomically: true, encoding: .utf8)
+      try compile(second, output: "second.o", root: root, workspace: workspace)
+      try compile(first, output: "first.o", root: root, workspace: workspace, flags: ["-DFIRST=1"])
+      let canonical = try XCTUnwrap(realpath(header.path, nil))
+      defer { free(canonical) }
+      let path = String(cString: canonical)
+      let raw = try RawIndexStore(storePath: root.appendingPathComponent("store").path, library: workspace.library)
+      var budget = RawIndexStoreBudget(visits: 10_000, stringBytes: 1_000_000)
+      var recordNames = Set<Data>()
+      var unitNames = Set<Data>()
+      var currentUnit: Data?
+      XCTAssertEqual(raw.visitUnits(budget: &budget) { event in
+        switch event.kind {
+        case .unitBegin:
+          currentUnit = event.name
+          XCTAssertFalse(event.workingDirectory.isEmpty)
+        case .dependency:
+          if String(decoding: event.path, as: UTF8.self).hasSuffix("/Shared.h") && !event.name.isEmpty {
+            recordNames.insert(event.name)
+            if let currentUnit { unitNames.insert(currentUnit) }
+          }
+        case .unitEnd: currentUnit = nil
+        default: XCTFail("unexpected unit traversal event")
+        }
+        return true
+      }, .complete)
+      XCTAssertEqual(recordNames.count, 2)
+      XCTAssertEqual(unitNames.count, 2)
+      var rawTypes = Set<String>()
+      for record in recordNames {
+        var sawEnd = false
+        XCTAssertEqual(raw.visitRecord(named: record, budget: &budget) { event in
+          if event.kind == .symbol { rawTypes.insert(String(decoding: event.name, as: UTF8.self)) }
+          if event.kind == .recordEnd { sawEnd = true }
+          return true
+        }, .complete)
+        XCTAssertTrue(sawEnd)
+      }
+      XCTAssertTrue(rawTypes.isSuperset(of: ["FirstType", "SecondType"]))
+      for verified in [false, true] {
+        let index = try open(root, workspace, database: verified ? "checked" : "ordinary", verified: verified)
+        let symbols = index.symbols(inFilePath: path)
+        XCTAssertTrue(Set(symbols.map(\.name)).isSuperset(of: ["FirstType", "SecondType"]))
+        let occurrences = index.symbolOccurrences(inFilePath: path)
+        XCTAssertTrue(Set(occurrences.map(\.symbol.name)).isSuperset(of: ["FirstType", "SecondType"]))
+        XCTAssertTrue(occurrences.allSatisfy { $0.location.path == path })
+        XCTAssertFalse(index.forEachSymbolOccurrence(inFilePath: path) { _ in false })
+        if verified {
+          var foundRecords = Set<Data>()
+          var foundUnits = Set<Data>()
+          XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &budget) { event in
+            XCTAssertEqual(event.kind, .association)
+            XCTAssertEqual(event.path, Data(path.utf8))
+            XCTAssertFalse(event.rawPath.isEmpty)
+            foundRecords.insert(event.name)
+            foundUnits.insert(event.unitName)
+            return true
+          }, .complete)
+          XCTAssertEqual(foundRecords, recordNames)
+          XCTAssertEqual(foundUnits, unitNames)
+        }
+      }
+    }
+  }
+
+  func testRawTraversalFailureStopAndBudgetAreDistinct() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("raw.cpp")
+      try "struct Base {}; struct Derived : Base {};".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "raw.o", root: root, workspace: workspace)
+      let name = Data(try XCTUnwrap(records(root).first).lastPathComponent.utf8)
+      let raw = try RawIndexStore(storePath: root.appendingPathComponent("store").path, library: workspace.library)
+      var budget = RawIndexStoreBudget(visits: 10_000, stringBytes: 1_000_000)
+      XCTAssertEqual(raw.visitRecord(named: name, budget: &budget) { _ in false }, .stopped)
+      var relationEvents = 0
+      XCTAssertEqual(raw.visitRecord(named: name, budget: &budget) { event in
+        if event.kind == .relation { relationEvents += 1 }
+        return event.kind != .relation
+      }, .stopped)
+      XCTAssertEqual(relationEvents, 1)
+      var tiny = RawIndexStoreBudget(visits: 1, stringBytes: 1_000_000)
+      XCTAssertEqual(raw.visitRecord(named: name, budget: &tiny) { _ in true }, .workLimitExceeded)
+      var noFields = RawIndexStoreBudget(visits: 100, stringBytes: 1000, maximumFieldBytes: 1)
+      XCTAssertEqual(raw.visitRecord(named: name, budget: &noFields) { _ in XCTFail("oversize record name was delivered"); return true }, .workLimitExceeded)
+      XCTAssertEqual(raw.visitRecord(named: Data([0xff]), budget: &budget) { _ in XCTFail("invalid name"); return true }, .invalidData)
+      XCTAssertEqual(raw.visitRecord(named: name + Data([0, 65]), budget: &budget) { _ in XCTFail("NUL suffix"); return true }, .invalidData)
+      XCTAssertEqual(raw.visitRecord(named: Data([0]), budget: &budget) { _ in XCTFail("NUL name"); return true }, .invalidData)
+      var ended = false
+      XCTAssertEqual(raw.visitRecord(named: Data("absent-record".utf8), budget: &budget) { event in
+        ended = ended || event.kind == .recordEnd
+        return true
+      }, .failed)
+      XCTAssertFalse(ended)
+      let remaining = budget.remainingVisits
+      XCTAssertEqual(raw.visitRecord(named: name, budget: &budget) { _ in true }, .complete)
+      XCTAssertLessThan(budget.remainingVisits, remaining)
+    }
+  }
+
+  func testRawCensusReportsEmptySwiftRecord() throws {
+    try withStore { root, workspace in
+      let empty = root.appendingPathComponent("Empty.swift")
+      let valid = root.appendingPathComponent("Valid.swift")
+      try "// No declarations.\n".write(to: empty, atomically: true, encoding: .utf8)
+      try "public struct Known {}\n".write(to: valid, atomically: true, encoding: .utf8)
+      let process = Process()
+      process.executableURL = try XCTUnwrap(findTool(name: "swiftc"))
+      process.arguments = ["-emit-module", "-module-name", "RawFixture", "-emit-module-path",
+        root.appendingPathComponent("RawFixture.swiftmodule").path, "-index-store-path",
+        root.appendingPathComponent("store").path, empty.path, valid.path]
+      try process.run()
+      process.waitUntilExit()
+      XCTAssertEqual(process.terminationStatus, 0)
+      let record = try XCTUnwrap(records(root).first { $0.lastPathComponent.hasPrefix("Empty.swift-") })
+      let raw = try RawIndexStore(storePath: root.appendingPathComponent("store").path, library: workspace.library)
+      var budget = RawIndexStoreBudget(visits: 100_000, stringBytes: 4_000_000)
+      var events: [RawIndexStore.Event.Kind] = []
+      XCTAssertEqual(raw.visitRecord(named: Data(record.lastPathComponent.utf8), budget: &budget) { event in
+        events.append(event.kind)
+        return true
+      }, .complete)
+      XCTAssertEqual(events, [.recordBegin, .recordEnd])
+      let index = try open(root, workspace)
+      XCTAssertTrue(index.forEachSymbolOccurrence(inFilePath: empty.resolvingSymlinksInPath().path) { _ in
+        XCTFail("empty record must not produce occurrences")
+        return true
+      })
+    }
+  }
+
+  func testVerifiedAssociationFixturePreservesTwoSpellingsAndRejectsMissingProof() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("Alias.c")
+      try "struct Alias { int value; };".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "alias.o", root: root, workspace: workspace)
+      let canonical = try XCTUnwrap(realpath(source.path, nil))
+      defer { free(canonical) }
+      let path = String(cString: canonical)
+      let alias = root.appendingPathComponent("Other.c")
+      try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: source)
+      let first = source.path, second = alias.path
+      let record = try XCTUnwrap(records(root).first).lastPathComponent
+      let unit = try XCTUnwrap(storeUnits(root).first).lastPathComponent
+      func expected(_ spelling: String) -> RawIndexStore.Association {
+        RawIndexStore.Association(unitName: Data(unit.utf8), recordName: Data(record.utf8),
+          canonicalPath: Data(path.utf8), rawPath: Data(spelling.utf8), module: Data("Fixture".utf8),
+          target: Data("fixture-target".utf8), workingDirectory: Data("/".utf8), mainFile: Data(first.utf8), isSystem: false)
+      }
+      let all = Set([expected(first), expected(second)])
+      for omitSecond in [false, true] {
+        let database = omitSecond ? "missing-alias" : "complete-alias"
+        XCTAssertTrue(createAliasAssociationFixture(root.appendingPathComponent(database).path,
+          unit, record, path, first, second, omitSecond, false))
+        let index = try open(root, workspace, database: database, readonly: true)
+        var budget = RawIndexStoreBudget(visits: 1_000, stringBytes: 1_000_000)
+        var observed = Set<RawIndexStore.Association>()
+        let result = index.verifyFileAssociations(canonicalPath: path, expected: all, budget: &budget) {
+          observed.insert($0)
+          return true
+        }
+        XCTAssertEqual(result, omitSecond ? .failed : .complete)
+        if !omitSecond { XCTAssertEqual(observed, all) }
+      }
+      XCTAssertFalse(createAliasAssociationFixture(root.appendingPathComponent("conflicting-alias").path,
+        unit, record, path, first, first, false, true))
+    }
+  }
+
+  func testVerifiedImportReportsMapAndWorkLimits() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("bounded.c")
+      try (0..<12000).map { "struct Budget\($0) { int value; };" }.joined(separator: "\n")
+        .write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "bounded.o", root: root, workspace: workspace)
+      let names = try storeUnits(root).map(\.lastPathComponent)
+      func bounded(_ db: String, map: Int, budget: RawIndexStoreBudget) throws -> IndexStoreDB {
+        try IndexStoreDB(storePath: root.appendingPathComponent("store").path,
+          databasePath: root.appendingPathComponent(db).path, library: workspace.library,
+          waitUntilDoneInitializing: true, listenToUnitEvents: false,
+          verified: true, verifiedUnitNames: names, initialDatabaseSize: 1024 * 1024,
+          maximumDatabaseSize: map, importBudget: budget)
+      }
+      let enough = RawIndexStoreBudget(visits: 1_000_000, stringBytes: 100_000_000)
+      XCTAssertThrowsError(try bounded("map-refused", map: 1024 * 1024, budget: enough)) {
+        guard case IndexStoreDBError.workLimitExceeded = $0 else { return XCTFail("unexpected error: \($0)") }
+      }
+      XCTAssertThrowsError(try bounded("visit-refused", map: 64 * 1024 * 1024,
+        budget: RawIndexStoreBudget(visits: 10, stringBytes: 1_000_000))) {
+        guard case IndexStoreDBError.workLimitExceeded = $0 else { return XCTFail("unexpected error: \($0)") }
+      }
+      let index = try bounded("growth-bounded", map: 64 * 1024 * 1024, budget: enough)
+      XCTAssertEqual(index.allSymbolNames().filter { $0.hasPrefix("Budget") }.count, 12000)
+      let remaining = try XCTUnwrap(index.remainingImportBudget)
+      XCTAssertLessThan(remaining.remainingVisits, enough.remainingVisits - 24000)
+    }
+  }
+
+  func testTinyMapLimitsAndLongRetryAreTyped() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("large.c")
+      try (0..<35000).map { "struct Budget\($0) { int value; };" }.joined(separator: "\n")
+        .write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "large.o", root: root, workspace: workspace)
+      let names = try storeUnits(root).map(\.lastPathComponent)
+      let page = Int(getpagesize())
+      let store = root.appendingPathComponent("store").path
+      func bounded(_ name: String, initial: Int, maximum: Int) throws -> IndexStoreDB {
+        try IndexStoreDB(storePath: store, databasePath: root.appendingPathComponent(name).path,
+          library: workspace.library, waitUntilDoneInitializing: true, listenToUnitEvents: false,
+          verified: true, verifiedUnitNames: names, initialDatabaseSize: initial,
+          maximumDatabaseSize: maximum, importBudget: .init(visits: 4_000_000, stringBytes: 400_000_000))
+      }
+      for pages in 1...3 {
+        let cap = pages * page, name = "tiny-\(pages)"
+        XCTAssertThrowsError(try bounded(name, initial: cap, maximum: cap)) {
+          guard case IndexStoreDBError.workLimitExceeded = $0 else { return XCTFail("unexpected error: \($0)") }
+        }
+        if pages == 1 {
+          XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path))
+        } else {
+          let db = try savedDatabase(root, name: name)
+          XCTAssertLessThanOrEqual(try XCTUnwrap(db.appendingPathComponent("data.mdb").resourceValues(forKeys: [.fileSizeKey]).fileSize), cap)
+        }
+      }
+      for initial in [4 * page, 1024 * 1024] {
+        let cap = 4 * 1024 * 1024, name = "retry-\(initial)"
+        XCTAssertThrowsError(try bounded(name, initial: initial, maximum: cap)) {
+          guard case IndexStoreDBError.workLimitExceeded = $0 else { return XCTFail("unexpected error: \($0)") }
+        }
+        let db = try savedDatabase(root, name: name)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(db.appendingPathComponent("data.mdb").resourceValues(forKeys: [.fileSizeKey]).fileSize), cap)
+      }
+      let index = try bounded("growth-from-schema", initial: 2 * page, maximum: 32 * 1024 * 1024)
+      XCTAssertEqual(index.allSymbolNames().filter { $0.hasPrefix("Budget") }.count, 35000)
+    }
+  }
+
+  func testProviderFileMetadataMustMatchFirstRawAssociation() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("metadata.c")
+      try "struct Metadata { int x; };".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "metadata.o", root: root, workspace: workspace)
+      let canonical = try XCTUnwrap(realpath(source.path, nil))
+      defer { free(canonical) }
+      let path = String(cString: canonical)
+      var usr = "", record = ""
+      do {
+        let index = try open(root, workspace)
+        let definition = try XCTUnwrap(index.canonicalOccurrences(ofName: "Metadata").first)
+        usr = definition.symbol.usr
+        record = try XCTUnwrap(definition.recordName)
+        var budget = RawIndexStoreBudget(visits: 1_000, stringBytes: 1_000_000)
+        var observed = 0
+        XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &budget) {
+          XCTAssertFalse($0.isSystem)
+          observed += 1
+          return true
+        }, .complete)
+        XCTAssertEqual(observed, 1)
+      }
+      XCTAssertTrue(changeProviderFileMetadata(try savedDatabase(root, name: "db").path, record, path, nil, 1))
+      do {
+        let index = try open(root, workspace, readonly: true)
+        var budget = RawIndexStoreBudget(visits: 1_000, stringBytes: 1_000_000)
+        XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &budget) { _ in
+          XCTFail("conflicting system flag"); return true
+        }, .failed)
+        XCTAssertFalse(index.forEachSymbol(inFilePath: path) { _ in XCTFail("conflicting system flag"); return true })
+        XCTAssertFalse(index.forEachSymbolOccurrence(inFilePath: path) { _ in XCTFail("conflicting system flag"); return true })
+        XCTAssertFalse(index.forEachSymbolOccurrence(byUSR: usr, roles: .definition) { _ in XCTFail("conflicting system flag"); return true })
+      }
+      let unit = try XCTUnwrap(storeUnits(root).first).lastPathComponent
+      let alias = URL(fileURLWithPath: path).deletingLastPathComponent().path + "/./metadata.c"
+      let dbName = "normalized-alias"
+      XCTAssertTrue(createAliasAssociationFixture(root.appendingPathComponent(dbName).path, unit, record, path,
+        path, alias, false, true))
+      do {
+        let index = try open(root, workspace, database: dbName, readonly: true)
+        var budget = RawIndexStoreBudget(visits: 1_000, stringBytes: 1_000_000)
+        var modules = Set<Data>()
+        XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &budget) {
+          modules.insert($0.module); return true
+        }, .complete)
+        XCTAssertEqual(modules, [Data("Fixture".utf8), Data("Other".utf8)])
+        XCTAssertFalse(index.symbolOccurrences(inFilePath: path).isEmpty)
+      }
+      // Even if another alias has this module, the normalized row represents
+      // the first actual raw association of this unit/record/file.
+      XCTAssertTrue(changeProviderFileMetadata(try savedDatabase(root, name: dbName).path, record, path, "Other", -1))
+      let index = try open(root, workspace, database: dbName, readonly: true)
+      var budget = RawIndexStoreBudget(visits: 1_000, stringBytes: 1_000_000)
+      XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &budget) { _ in
+        XCTFail("changed normalized module"); return true
+      }, .failed)
+      XCTAssertFalse(index.forEachSymbolOccurrence(inFilePath: path) { _ in XCTFail("changed normalized module"); return true })
+    }
+  }
+
+  func testCheckedCanonicalPathUsesBytePrefixForUnicode() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("raw.c")
+      try "struct UnicodePath { int x; };".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "raw.o", root: root, workspace: workspace)
+      let record = try XCTUnwrap(records(root).first).lastPathComponent
+      let unit = try XCTUnwrap(storeUnits(root).first).lastPathComponent
+      // The slash participates in a composed Character with U+0301, but is
+      // still the first UTF-8 byte and an absolute Unix path separator.
+      let path = "/\u{301}tmp/raw.c"
+      let database = "unicode-path"
+      XCTAssertTrue(createAliasAssociationFixture(root.appendingPathComponent(database).path,
+        unit, record, path, path, path, true, false))
+      let index = try open(root, workspace, database: database, readonly: true)
+      var budget = RawIndexStoreBudget(visits: 1000, stringBytes: 1_000_000)
+      var count = 0
+      XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &budget) { event in
+        XCTAssertEqual(event.path, Data(path.utf8))
+        XCTAssertEqual(event.rawPath, Data(path.utf8))
+        count += 1
+        return true
+      }, .complete)
+      XCTAssertEqual(count, 1)
+    }
+  }
+
+  func testCheckedAssociationsRejectOversizedMetadataBeforeComparing() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("large.c")
+      try "struct Example { int x; };".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "large.o", root: root, workspace: workspace)
+      let canonical = try XCTUnwrap(realpath(source.path, nil))
+      defer { free(canonical) }
+      let path = String(cString: canonical)
+      do {
+        let index = try open(root, workspace)
+        var tiny = RawIndexStoreBudget(visits: 100, stringBytes: 1_000_000, maximumFieldBytes: 16)
+        XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &tiny) { _ in
+          XCTFail("oversized input was delivered"); return true
+        }, .workLimitExceeded)
+        var oversized = RawIndexStoreBudget(visits: 100, stringBytes: 1_000_000, maximumFieldBytes: 1024)
+        XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path + "\0trailing", budget: &oversized) { _ in
+          XCTFail("NUL input was delivered"); return true
+        }, .invalidData)
+        XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &oversized) { _ in true }, .complete)
+      }
+      XCTAssertTrue(enlargeFilename(try savedDatabase(root, name: "db").path, path, 8192))
+      let index = try open(root, workspace, readonly: true)
+      var budget = RawIndexStoreBudget(visits: 100, stringBytes: 1_000_000, maximumFieldBytes: 1024)
+      XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &budget) { _ in
+        XCTFail("corrupt filename was delivered"); return true
+      }, .workLimitExceeded)
+    }
+  }
+
+  func testCheckedFileOnlyUnitDoesNotReadUnrelatedWorkDirectory() throws {
+    try withStore { root, workspace in
+      let source = root.appendingPathComponent("raw.c")
+      try "struct Example { int x; };".write(to: source, atomically: true, encoding: .utf8)
+      try compile(source, output: "raw.o", root: root, workspace: workspace)
+      let canonical = try XCTUnwrap(realpath(source.path, nil))
+      defer { free(canonical) }
+      let path = String(cString: canonical)
+      let name = "file-only"
+      XCTAssertTrue(createFileOnlyUnit(root.appendingPathComponent(name).path, "unit", path, 8192))
+      let index = try open(root, workspace, database: name, readonly: true)
+      var budget = RawIndexStoreBudget(visits: 1, stringBytes: UInt64(2 * path.utf8.count + 4), maximumFieldBytes: 1024)
+      XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &budget) { _ in
+        XCTFail("file-only unit has no provider"); return true
+      }, .complete)
+      XCTAssertEqual(budget.remainingStringBytes, 0)
+      XCTAssertEqual(budget.remainingVisits, 0)
+    }
+  }
+
+  func testCheckedAssociationTraversalDoesNotBatchUnitIDs() throws {
+    try withStore { root, workspace in
+      let header = root.appendingPathComponent("Many.h")
+      try "struct Shared { int x; };".write(to: header, atomically: true, encoding: .utf8)
+      for i in 0..<24 {
+        let source = root.appendingPathComponent("unit\(i).c")
+        try "#include \"Many.h\"\nstruct Shared value\(i);".write(to: source, atomically: true, encoding: .utf8)
+        try compile(source, output: "unit\(i).o", root: root, workspace: workspace)
+      }
+      let index = try open(root, workspace)
+      let canonical = try XCTUnwrap(realpath(header.path, nil))
+      defer { free(canonical) }
+      let path = String(cString: canonical)
+      var zero = RawIndexStoreBudget(visits: 0, stringBytes: 100_000)
+      XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &zero) { _ in
+        XCTFail("unit was delivered despite exhausted quota"); return true
+      }, .workLimitExceeded)
+      // A checked per-unit traversal must never issue MDB_NEXT_MULTIPLE.
+      XCTAssertTrue(failNextMultiple(1))
+      defer { clearCursorFailure() }
+      var budget = RawIndexStoreBudget(visits: 100_000, stringBytes: 10_000_000)
+      var units = Set<Data>()
+      XCTAssertEqual(index.visitVerifiedFileAssociations(canonicalPath: path, budget: &budget) {
+        units.insert($0.unitName); return true
+      }, .complete)
+      XCTAssertEqual(units.count, 24)
+    }
+  }
+
+  func testIndependentRawCensusSurvivesPartialReverseIndexLoss() throws {
+    try withStore { root, workspace in
+      let a = root.appendingPathComponent("a.cpp"), b = root.appendingPathComponent("b.cpp")
+      try "struct Shared { int a; };".write(to: a, atomically: true, encoding: .utf8)
+      try "struct Shared { int b; };".write(to: b, atomically: true, encoding: .utf8)
+      try compile(a, output: "a.o", root: root, workspace: workspace)
+      try compile(b, output: "b.o", root: root, workspace: workspace)
+      var usr = ""
+      var removedRecord = ""
+      do {
+        let index = try open(root, workspace)
+        let definitions = index.canonicalOccurrences(ofName: "Shared")
+        XCTAssertEqual(definitions.count, 2)
+        usr = try XCTUnwrap(definitions.first?.symbol.usr)
+        XCTAssertTrue(definitions.allSatisfy { $0.symbol.usr == usr })
+        removedRecord = try XCTUnwrap(definitions.first?.recordName)
+      }
+      let database = try savedDatabase(root, name: "db")
+      XCTAssertTrue(removeUSRProvider(database.path, usr, removedRecord))
+      let reopened = try open(root, workspace, readonly: true)
+      var indexed: Set<String> = []
+      XCTAssertTrue(reopened.forEachSymbolOccurrence(byUSR: usr, roles: .definition) { occurrence in
+        if let name = occurrence.recordName { indexed.insert(name) }
+        return true
+      })
+      XCTAssertEqual(indexed.count, 1)
+      XCTAssertFalse(indexed.contains(removedRecord))
+      let raw = try RawIndexStore(storePath: root.appendingPathComponent("store").path, library: workspace.library)
+      var budget = RawIndexStoreBudget(visits: 10_000, stringBytes: 10_000_000)
+      var names = Set<Data>()
+      XCTAssertEqual(raw.visitUnits(budget: &budget) { event in
+        if event.kind == .dependency && event.dependencyKind == 2 { names.insert(event.name) }
+        return true
+      }, .complete)
+      var rawDefinitions = Set<Data>()
+      for name in names {
+        XCTAssertEqual(raw.visitRecord(named: name, budget: &budget) { event in
+          if event.kind == .occurrenceBegin && event.usr == Data(usr.utf8) && event.roles & 2 != 0 {
+            rawDefinitions.insert(name)
+          }
+          return true
+        }, .complete)
+      }
+      XCTAssertEqual(rawDefinitions.count, 2)
+      XCTAssertTrue(rawDefinitions.contains(Data(removedRecord.utf8)))
+      XCTAssertEqual(Set(indexed.map { Data($0.utf8) }).count, 1)
+    }
+  }
+
 }

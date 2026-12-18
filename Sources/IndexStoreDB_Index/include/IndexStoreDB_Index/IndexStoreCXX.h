@@ -492,12 +492,15 @@ public:
     Unit,
     Record,
     File,
+    Unknown,
   };
+  uint32_t getRawKind() { return static_cast<uint32_t>(lib->api().unit_dependency_get_kind(obj)); }
   DependencyKind getKind() {
     switch (lib->api().unit_dependency_get_kind(obj)) {
     case INDEXSTORE_UNIT_DEPENDENCY_UNIT: return DependencyKind::Unit;
     case INDEXSTORE_UNIT_DEPENDENCY_RECORD: return DependencyKind::Record;
     case INDEXSTORE_UNIT_DEPENDENCY_FILE: return DependencyKind::File;
+    default: return DependencyKind::Unknown;
     }
   }
   bool isSystem() { return lib->api().unit_dependency_is_system(obj); }

@@ -32,6 +32,20 @@ bool corruptUnitMetadataName(const char *databasePath, const char *unitName);
 size_t databaseMapSize(const char *databasePath);
 int maximumKeySize(const char *databasePath);
 
+bool createAliasAssociationFixture(const char *databasePath, const char *unitName,
+                                   const char *recordName, const char *canonicalPath,
+                                   const char *firstSpelling, const char *secondSpelling,
+                                   bool omitSecond, bool conflictingMetadata);
+
+bool removeUSRProvider(const char *databasePath, const char *usr, const char *recordName);
+
+bool removeProviderFile(const char *databasePath, const char *recordName, const char *filePath);
+bool enlargeFilename(const char *databasePath, const char *filePath, size_t length);
+bool createFileOnlyUnit(const char *databasePath, const char *unitName, const char *filePath, size_t workDirLength);
+
+bool changeProviderFileMetadata(const char *databasePath, const char *recordName,
+                                const char *filePath, const char *module, int systemFlag);
+
 #ifdef __cplusplus
 }
 #endif

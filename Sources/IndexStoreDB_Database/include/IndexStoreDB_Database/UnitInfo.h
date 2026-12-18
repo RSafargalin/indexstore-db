@@ -27,9 +27,13 @@ struct UnitInfo {
   struct Provider {
     IDCode ProviderCode;
     IDCode FileCode;
+    IDCode RawPathCode;
+    IDCode ModuleCode;
+    IDCode RawModuleCode;
+    uint64_t IsSystem = 0;
 
     friend bool operator ==(const Provider &lhs, const Provider &rhs) {
-      return lhs.ProviderCode == rhs.ProviderCode && lhs.FileCode == rhs.FileCode;
+      return lhs.ProviderCode == rhs.ProviderCode && lhs.FileCode == rhs.FileCode && lhs.RawPathCode == rhs.RawPathCode;
     }
     friend bool operator !=(const Provider &lhs, const Provider &rhs) {
       return !(lhs == rhs);
@@ -51,6 +55,8 @@ struct UnitInfo {
   ArrayRef<IDCode> FileDepends;
   ArrayRef<IDCode> UnitDepends;
   ArrayRef<Provider> ProviderDepends;
+  IDCode WorkingDirectoryCode;
+  IDCode RawMainFileCode;
 
   bool isInvalid() const { return UnitName.empty(); }
   bool isValid() const { return !isInvalid(); }
@@ -62,7 +68,7 @@ struct UnitInfo {
 namespace std {
 template <> struct hash<IndexStoreDB::db::UnitInfo::Provider> {
   size_t operator()(const IndexStoreDB::db::UnitInfo::Provider &k) const {
-    return llvm::hash_combine(k.FileCode.value(), k.ProviderCode.value());
+    return llvm::hash_combine(k.FileCode.value(), k.ProviderCode.value(), k.RawPathCode.value());
   }
 };
 }
