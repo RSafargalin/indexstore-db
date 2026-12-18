@@ -17,12 +17,15 @@ import Foundation
 
 public enum IndexStoreDBError: Error {
   case create(String)
+  case incompleteImport
   case loadIndexStore(String)
 }
 
 extension IndexStoreDBError: LocalizedError {
   public var errorDescription: String? {
     switch self {
+    case .incompleteImport:
+      return "incomplete index store import"
     case .create(let msg):
       return "indexstoredb_index_create error: \(msg)"
     case .loadIndexStore(let msg):

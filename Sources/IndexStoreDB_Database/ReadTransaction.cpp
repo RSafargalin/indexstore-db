@@ -206,7 +206,7 @@ static bool passFileReferencesForProviderCursor(lmdb::val &key,
 
 bool ReadTransaction::Implementation::getProviderFileCodeReferences(IDCode provider,
     function_ref<bool(IDCode unitCode)> unitFilter,
-    function_ref<bool(IDCode pathCode, IDCode unitCode, llvm::sys::TimePoint<> modTime, IDCode moduleNameCode, bool isSystem)> receiver) {
+    function_ref<bool(IDCode pathCode, IDCode unitCode, llvm::sys::TimePoint<> modTime, IDCode moduleNameCode, bool isSystem)> receiver, bool preserveUnits) {
   auto &db = DBase->impl();
   auto &dbiFilesByProvider = db.getDBITimestampedFilesByProvider();
   auto cursor = lmdb::cursor::open(Txn, dbiFilesByProvider);
@@ -217,6 +217,19 @@ bool ReadTransaction::Implementation::getProviderFileCodeReferences(IDCode provi
   if (!found)
     return true;
 
+  if (preserveUnits) {
+    do {
+      if (value.size() != sizeof(TimestampedFileForProviderData))
+        throw std::runtime_error("invalid provider file metadata");
+      TimestampedFileForProviderData entry;
+      memcpy(&entry, value.data(), sizeof(entry));
+      auto modTime = llvm::sys::TimePoint<>(std::chrono::nanoseconds(entry.NanoTime));
+      if (unitFilter(entry.UnitCode) &&
+          !receiver(entry.FileCode, entry.UnitCode, modTime, entry.ModuleNameCode, entry.IsSystem))
+        return false;
+    } while (cursor.get(key, value, MDB_NEXT_DUP));
+    return true;
+  }
   return passFileReferencesForProviderCursor(key, value, cursor, std::move(unitFilter), std::move(receiver));
 }
 
@@ -611,25 +624,30 @@ bool ReadTransaction::Implementation::foreachUnitContainingUnit(IDCode unitCode,
 void ReadTransaction::Implementation::collectRootUnits(
                              IDCode unitCode,
                              SmallVectorImpl<UnitInfo> &rootUnits,
-                             std::unordered_set<IDCode> &visited) {
+                             std::unordered_set<IDCode> &visited, bool verified) {
   if (visited.count(unitCode))
     return;
   visited.insert(unitCode);
 
   auto unitInfo = getUnitInfo(unitCode);
-  if (unitInfo.isInvalid())
+  if (unitInfo.isInvalid()) {
+    if (verified)
+      throw std::runtime_error("missing unit visibility ancestor");
     return;
+  }
 
   if (unitInfo.HasMainFile) {
     rootUnits.push_back(std::move(unitInfo));
     return;
   }
 
-  foreachUnitContainingUnit(unitCode, [&](ArrayRef<IDCode> contUnits) -> bool {
+  bool complete = foreachUnitContainingUnit(unitCode, [&](ArrayRef<IDCode> contUnits) -> bool {
     for (IDCode contUnit : contUnits)
-      collectRootUnits(contUnit, rootUnits, visited);
+      collectRootUnits(contUnit, rootUnits, visited, verified);
     return true;
   });
+  if (verified && !complete)
+    throw std::runtime_error("incomplete unit ancestor traversal");
 }
 
 bool ReadTransaction::Implementation::foreachRootUnitOfFile(IDCode pathCode,
@@ -652,10 +670,10 @@ bool ReadTransaction::Implementation::foreachRootUnitOfFile(IDCode pathCode,
 }
 
 bool ReadTransaction::Implementation::foreachRootUnitOfUnit(IDCode unitCode,
-    function_ref<bool(const UnitInfo &unitInfo)> receiver) {
+    function_ref<bool(const UnitInfo &unitInfo)> receiver, bool verified) {
   SmallVector<UnitInfo, 32> rootUnits;
   std::unordered_set<IDCode> visited;
-  collectRootUnits(unitCode, rootUnits, visited);
+  collectRootUnits(unitCode, rootUnits, visited, verified);
 
   for (auto &root : rootUnits) {
     if (!receiver(root))
@@ -705,8 +723,8 @@ bool ReadTransaction::getProviderFileReferences(IDCode provider,
 
 bool ReadTransaction::getProviderFileCodeReferences(IDCode provider,
     function_ref<bool(IDCode unitCode)> unitFilter,
-    function_ref<bool(IDCode pathCode, IDCode unitCode, llvm::sys::TimePoint<> modTime, IDCode moduleNameCode, bool isSystem)> receiver) {
-  return Impl->getProviderFileCodeReferences(provider, std::move(unitFilter), std::move(receiver));
+    function_ref<bool(IDCode pathCode, IDCode unitCode, llvm::sys::TimePoint<> modTime, IDCode moduleNameCode, bool isSystem)> receiver, bool preserveUnits) {
+  return Impl->getProviderFileCodeReferences(provider, std::move(unitFilter), std::move(receiver), preserveUnits);
 }
 
 bool ReadTransaction::foreachProviderAndFileCodeReference(
@@ -806,8 +824,8 @@ bool ReadTransaction::foreachRootUnitOfFile(IDCode filePathCode,
 }
 
 bool ReadTransaction::foreachRootUnitOfUnit(IDCode unitCode,
-                                            function_ref<bool(const UnitInfo &unitInfo)> receiver) {
-  return Impl->foreachRootUnitOfUnit(unitCode, std::move(receiver));
+                                            function_ref<bool(const UnitInfo &unitInfo)> receiver, bool verified) {
+  return Impl->foreachRootUnitOfUnit(unitCode, std::move(receiver), verified);
 }
 
 void ReadTransaction::getDirectDependentUnits(IDCode unitCode, SmallVectorImpl<IDCode> &units) {

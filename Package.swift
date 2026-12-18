@@ -54,7 +54,8 @@ let package = Package(
       dependencies: ["IndexStoreDB", "ISDBTestSupport", "IndexStoreDBFaultSupport"]),
     .target(
       name: "IndexStoreDBFaultSupport",
-      dependencies: ["IndexStoreDB_Database", .product(name: "CLMDB", package: "swift-lmdb")],
+      dependencies: ["IndexStoreDB_Database", "IndexStoreDB_Index", "IndexStoreDB_CIndexStoreDB",
+                     .product(name: "CLMDB", package: "swift-lmdb")],
       path: "Tests/IndexStoreDBFaultSupport",
       cSettings: [.define("INDEXSTOREDB_TEST_FAILURES", .when(configuration: .debug))]),
 

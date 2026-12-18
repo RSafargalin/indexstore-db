@@ -31,6 +31,8 @@ namespace index {
 struct FileAndTarget {
   TimestampedPath Path;
   std::string Target;
+  std::string UnitName;
+  SymbolProviderKind ProviderKind = SymbolProviderKind::Clang;
 };
 
 class StoreSymbolRecord : public SymbolDataProvider {

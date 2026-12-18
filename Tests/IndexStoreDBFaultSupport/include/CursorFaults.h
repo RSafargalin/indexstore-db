@@ -22,6 +22,11 @@ void clearCursorFailure(void);
 // Clear a table in a closed test database while retaining its schema.
 bool clearDatabaseTable(const char *databasePath, const char *table);
 
+// The C++ index API exposes visibility filters and initial map size for testing.
+void *createTestingIndex(const char *storePath, const char *databasePath,
+                         const char *libraryPath, bool verified, bool readonly,
+                         const char *visibleMainFile, size_t initialMapSize,
+                         const char * _Nonnull const * _Nullable names, size_t nameCount);
 bool removeUnitMetadata(const char *databasePath, const char *unitName);
 bool corruptUnitMetadataName(const char *databasePath, const char *unitName);
 size_t databaseMapSize(const char *databasePath);

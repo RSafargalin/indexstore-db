@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <deque>
+#include <stdexcept>
 
 using namespace IndexStoreDB;
 using namespace IndexStoreDB::index;
@@ -38,6 +39,7 @@ namespace {
 
 class SymbolIndexImpl {
   DatabaseRef DBase;
+  const bool Verified;
   indexstore::IndexStoreRef IdxStore;
   std::shared_ptr<FileVisibilityChecker> VisibilityChecker;
 
@@ -50,12 +52,12 @@ class SymbolIndexImpl {
 
 public:
   SymbolIndexImpl(DatabaseRef dbase, indexstore::IndexStoreRef indexStore,
-                  std::shared_ptr<FileVisibilityChecker> visibilityChecker)
-    : DBase(std::move(dbase)), IdxStore(std::move(indexStore)), VisibilityChecker(std::move(visibilityChecker)) {}
+                  std::shared_ptr<FileVisibilityChecker> visibilityChecker, bool verified)
+    : DBase(std::move(dbase)), Verified(verified), IdxStore(std::move(indexStore)), VisibilityChecker(std::move(visibilityChecker)) {}
 
   DatabaseRef getDBase() const { return DBase; }
 
-  void importSymbols(ImportTransaction &Import, SymbolDataProviderRef Provider);
+  bool importSymbols(ImportTransaction &Import, SymbolDataProviderRef Provider);
   void printStats(raw_ostream &OS);
 
   void dumpProviderFileAssociations(raw_ostream &OS);
@@ -118,10 +120,12 @@ private:
 
   bool foreachCanonicalSymbolImpl(bool workspaceOnly,
                                   function_ref<bool(ReadTransaction &, function_ref<bool(ArrayRef<IDCode> usrCode)> usrConsumer)> usrProducer,
-                                  function_ref<bool(SymbolDataProviderRef, std::vector<std::pair<IDCode, bool>> USRs)> receiver);
+                                  function_ref<bool(SymbolDataProviderRef, std::vector<std::pair<IDCode, bool>> USRs)> receiver,
+                                  bool allDeclarationsAndDefinitions = false);
   bool foreachCanonicalSymbolOccurrenceImpl(bool workspaceOnly,
                                             function_ref<bool(ReadTransaction &, function_ref<bool(ArrayRef<IDCode> usrCode)> usrConsumer)> usrProducer,
-                                            function_ref<bool(SymbolOccurrenceRef)> Receiver);
+                                            function_ref<bool(SymbolOccurrenceRef)> Receiver,
+                                            bool allDeclarationsAndDefinitions = false);
   std::vector<SymbolDataProviderRef> lookupProvidersForUSR(StringRef USR, SymbolRoleSet roles, SymbolRoleSet relatedRoles);
   std::vector<std::pair<SymbolDataProviderRef, bool>> findCanonicalProvidersForUSR(IDCode usrCode);
   SymbolDataProviderRef createVisibleProviderForCode(IDCode providerCode, ReadTransaction &reader);
@@ -130,7 +134,7 @@ private:
 
 } // anonymous namespace
 
-void SymbolIndexImpl::importSymbols(ImportTransaction &import, SymbolDataProviderRef Provider) {
+bool SymbolIndexImpl::importSymbols(ImportTransaction &import, SymbolDataProviderRef Provider) {
   ++NumProvidersAdded;
 
   // FIXME: The records may contain duplicate USRs at the symbol array, the following
@@ -144,7 +148,7 @@ void SymbolIndexImpl::importSymbols(ImportTransaction &import, SymbolDataProvide
   };
   BumpPtrAllocator Alloc;
   StringMap<CoreSymbolData, BumpPtrAllocator&> CoreSymbols(Alloc);
-  Provider->foreachCoreSymbolData([&](StringRef USR, StringRef Name,
+  bool complete = Provider->foreachCoreSymbolData([&](StringRef USR, StringRef Name,
                                       SymbolInfo Info,
                                       SymbolRoleSet Roles,
                                       SymbolRoleSet RelatedRoles)->bool {
@@ -163,6 +167,8 @@ void SymbolIndexImpl::importSymbols(ImportTransaction &import, SymbolDataProvide
     }
     return true;
   });
+  if (!complete && Verified)
+    return false;
 
   IDCode providerCode = import.addProviderName(Provider->getIdentifier());
   bool hasTestSymbols = false;
@@ -177,6 +183,7 @@ void SymbolIndexImpl::importSymbols(ImportTransaction &import, SymbolDataProvide
   if (hasTestSymbols) {
     import.setProviderContainsTestSymbols(providerCode);
   }
+  return complete;
 }
 
 void SymbolIndexImpl::printStats(raw_ostream &OS) {
@@ -210,28 +217,38 @@ void SymbolIndexImpl::dumpProviderFileAssociations(raw_ostream &OS) {
 
 SymbolDataProviderRef SymbolIndexImpl::createVisibleProviderForCode(IDCode providerCode, ReadTransaction &reader) {
   return createProviderForCode(providerCode, reader, [&](const UnitInfo &unitInfo) -> bool {
-    return VisibilityChecker->isUnitVisible(unitInfo, reader);
+    return VisibilityChecker->isUnitVisible(unitInfo, reader, Verified);
   });
 }
 
 SymbolDataProviderRef SymbolIndexImpl::createProviderForCode(IDCode providerCode, ReadTransaction &reader, function_ref<bool(const UnitInfo &)> unitFilter) {
   StringRef recordName = reader.getProviderName(providerCode);
-  if (recordName.empty()) {
+  if (recordName.empty() || (Verified && makeIDCodeFromString(recordName) != providerCode)) {
     ++NumMissingProvidersLookedUp;
+    if (Verified)
+      throw std::runtime_error("missing provider name");
     return nullptr;
   }
 
   Optional<SymbolProviderKind> providerKind;
   SmallVector<FileAndTarget, 8> fileRefs;
-  auto unitCodeFilter = [&reader, unitFilter](IDCode unitCode) -> bool {
+  bool sawUnit = false;
+  auto unitCodeFilter = [this, &reader, unitFilter, &sawUnit](IDCode unitCode) -> bool {
+    sawUnit = true;
     auto unitInfo = reader.getUnitInfo(unitCode);
-    if (unitInfo.isInvalid())
+    if (unitInfo.isInvalid()) {
+      if (Verified)
+        throw std::runtime_error("missing provider unit");
       return false;
-    return unitFilter(reader.getUnitInfo(unitCode));
+    }
+    return unitFilter(unitInfo);
   };
-  reader.getProviderFileCodeReferences(providerCode, unitCodeFilter, [&](IDCode pathCode, IDCode unitCode, llvm::sys::TimePoint<> modTime, IDCode moduleNameCode, bool isSystem) -> bool {
+  bool complete = reader.getProviderFileCodeReferences(providerCode, unitCodeFilter, [&](IDCode pathCode, IDCode unitCode, llvm::sys::TimePoint<> modTime, IDCode moduleNameCode, bool isSystem) -> bool {
     auto unitInfo = reader.getUnitInfo(unitCode);
     assert(!unitInfo.isInvalid());
+    if (Verified && (unitInfo.ModTime != modTime ||
+        std::find(unitInfo.ProviderDepends.begin(), unitInfo.ProviderDepends.end(), UnitInfo::Provider{providerCode, pathCode}) == unitInfo.ProviderDepends.end()))
+      throw std::runtime_error("invalid provider unit association");
 
     if (!providerKind.hasValue()) {
       providerKind = unitInfo.SymProviderKind;
@@ -239,17 +256,29 @@ SymbolDataProviderRef SymbolIndexImpl::createProviderForCode(IDCode providerCode
     CanonicalFilePathRef sysroot;
     if (unitInfo.HasSysroot) {
       sysroot = reader.getDirectoryFromCode(unitInfo.SysrootCode);
+      if (Verified && sysroot.empty())
+        throw std::runtime_error("missing provider sysroot");
     }
     std::string pathString;
     llvm::raw_string_ostream OS(pathString);
     if (reader.getFullFilePathFromCode(pathCode, OS)) {
+      auto module = reader.getModuleName(moduleNameCode);
+      auto target = reader.getTargetName(unitInfo.TargetCode);
+      if (Verified && (makeIDCodeFromString(OS.str()) != pathCode ||
+                       (moduleNameCode != IDCode() && (module.empty() || makeIDCodeFromString(module) != moduleNameCode)) ||
+                       (unitInfo.TargetCode != IDCode() && (target.empty() || makeIDCodeFromString(target) != unitInfo.TargetCode))))
+        throw std::runtime_error("missing provider metadata");
       FileAndTarget value{
-        TimestampedPath{std::move(OS.str()), modTime, reader.getModuleName(moduleNameCode), isSystem, sysroot},
-        reader.getTargetName(unitInfo.TargetCode)};
+        TimestampedPath{std::move(OS.str()), modTime, module, isSystem, sysroot},
+        target, Verified ? unitInfo.UnitName.str() : std::string(), unitInfo.SymProviderKind};
       fileRefs.push_back(std::move(value));
+    } else if (Verified) {
+      throw std::runtime_error("missing provider file path");
     }
     return true;
-  });
+  }, Verified);
+  if (!complete || (Verified && !sawUnit))
+    throw std::runtime_error("incomplete provider file traversal");
   if (fileRefs.empty())
     return nullptr;
 
@@ -306,8 +335,10 @@ bool SymbolIndexImpl::foreachRelatedSymbolOccurrenceByUSR(StringRef USR,
 
 bool SymbolIndexImpl::foreachCanonicalSymbolImpl(bool workspaceOnly,
                                                  function_ref<bool(ReadTransaction &, function_ref<bool(ArrayRef<IDCode> usrCode)> usrConsumer)> usrProducer,
-                                                 function_ref<bool(SymbolDataProviderRef, std::vector<std::pair<IDCode, bool>> USRs)> receiver) {
-  SymbolRoleSet DeclOrCanon = SymbolRoleSet(SymbolRole::Declaration) | SymbolRole::Canonical;
+                                                 function_ref<bool(SymbolDataProviderRef, std::vector<std::pair<IDCode, bool>> USRs)> receiver,
+                                                 bool allDeclarationsAndDefinitions) {
+  SymbolRoleSet lookupRoles = SymbolRoleSet(SymbolRole::Declaration) |
+    (allDeclarationsAndDefinitions ? SymbolRole::Definition : SymbolRole::Canonical);
 
   struct PerProviderInfo {
     SymbolDataProviderRef Provider;
@@ -321,14 +352,14 @@ bool SymbolIndexImpl::foreachCanonicalSymbolImpl(bool workspaceOnly,
       for (IDCode usrCode : usrCodes) {
         // Pairs of (IDCode, isCanon), canonicals go at the front.
         std::deque<std::pair<IDCode, bool>> providerCodes;
-        bool complete = reader.lookupProvidersForUSR(usrCode, DeclOrCanon, None, [&](IDCode providerCode, SymbolRoleSet roles, SymbolRoleSet relatedRoles) -> bool {
-          if (roles.contains(SymbolRole::Canonical))
+        bool complete = reader.lookupProvidersForUSR(usrCode, lookupRoles, None, [&](IDCode providerCode, SymbolRoleSet roles, SymbolRoleSet relatedRoles) -> bool {
+          if (!allDeclarationsAndDefinitions && roles.contains(SymbolRole::Canonical))
             providerCodes.push_front({providerCode, true});
           else
             providerCodes.push_back({providerCode, false});
           return true;
         });
-        if (!complete)
+        if (!complete || (allDeclarationsAndDefinitions && providerCodes.empty()))
           return false;
 
         auto getProvInfo = [&](IDCode provCode) -> PerProviderInfo & {
@@ -377,8 +408,10 @@ bool SymbolIndexImpl::foreachCanonicalSymbolImpl(bool workspaceOnly,
 
 bool SymbolIndexImpl::foreachCanonicalSymbolOccurrenceImpl(bool workspaceOnly,
                                                            function_ref<bool(ReadTransaction &, function_ref<bool(ArrayRef<IDCode> usrCode)> usrConsumer)> usrProducer,
-                                                           function_ref<bool(SymbolOccurrenceRef)> Receiver) {
-  SymbolRoleSet DeclOrCanon = SymbolRoleSet(SymbolRole::Declaration) | SymbolRole::Canonical;
+                                                           function_ref<bool(SymbolOccurrenceRef)> Receiver,
+                                                           bool allDeclarationsAndDefinitions) {
+  SymbolRoleSet lookupRoles = SymbolRoleSet(SymbolRole::Declaration) |
+    (allDeclarationsAndDefinitions ? SymbolRole::Definition : SymbolRole::Canonical);
   return foreachCanonicalSymbolImpl(workspaceOnly, usrProducer, [&](SymbolDataProviderRef Prov, std::vector<std::pair<IDCode, bool>> USRsInfo) -> bool {
     SmallVector<IDCode, 16> USRs;
     USRs.reserve(USRsInfo.size());
@@ -386,7 +419,7 @@ bool SymbolIndexImpl::foreachCanonicalSymbolOccurrenceImpl(bool workspaceOnly,
       USRs.push_back(Entry.first);
     }
 
-    bool Finished = Prov->foreachSymbolOccurrenceByUSR(USRs, DeclOrCanon, [&](SymbolOccurrenceRef Occur)->bool{
+    bool Finished = Prov->foreachSymbolOccurrenceByUSR(USRs, lookupRoles, [&](SymbolOccurrenceRef Occur)->bool{
       IDCode OccurUSRCode = makeIDCodeFromString(Occur->getSymbol()->getUSR());
       auto It = std::find_if(USRsInfo.begin(), USRsInfo.end(), [&](const std::pair<IDCode, bool> &Info)->bool {
         return Info.first == OccurUSRCode;
@@ -404,7 +437,7 @@ bool SymbolIndexImpl::foreachCanonicalSymbolOccurrenceImpl(bool workspaceOnly,
     ++NumProviderForeachSymbolOccurrenceByUSR;
 
     return Finished;
-  });
+  }, allDeclarationsAndDefinitions);
 }
 
 bool SymbolIndexImpl::foreachCanonicalSymbolOccurrenceContainingPattern(StringRef Pattern,
@@ -430,7 +463,7 @@ bool SymbolIndexImpl::foreachCanonicalSymbolOccurrenceByName(StringRef name,
     if (occurrence->getSymbol()->getName() != name)
       return true;
     return receiver(std::move(occurrence));
-  });
+  }, Verified);
 }
 
 bool SymbolIndexImpl::foreachSymbolName(function_ref<bool(StringRef name)> receiver) {
@@ -666,8 +699,8 @@ llvm::Optional<sys::TimePoint<>> SymbolIndexImpl::timestampOfLatestUnitForFile(C
 void SymbolDataProvider::anchor() {}
 
 SymbolIndex::SymbolIndex(DatabaseRef dbase, indexstore::IndexStoreRef indexStore,
-                         std::shared_ptr<FileVisibilityChecker> visibilityChecker) {
-  Impl = new SymbolIndexImpl(std::move(dbase), std::move(indexStore), std::move(visibilityChecker));
+                         std::shared_ptr<FileVisibilityChecker> visibilityChecker, bool verified) {
+  Impl = new SymbolIndexImpl(std::move(dbase), std::move(indexStore), std::move(visibilityChecker), verified);
 }
 
 #define IMPL static_cast<SymbolIndexImpl*>(Impl)
@@ -680,7 +713,7 @@ DatabaseRef SymbolIndex::getDBase() const {
   return IMPL->getDBase();
 }
 
-void SymbolIndex::importSymbols(ImportTransaction &Import, SymbolDataProviderRef Provider) {
+bool SymbolIndex::importSymbols(ImportTransaction &Import, SymbolDataProviderRef Provider) {
   return IMPL->importSymbols(Import, std::move(Provider));
 }
 

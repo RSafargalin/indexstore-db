@@ -44,6 +44,8 @@ namespace index {
   struct StoreUnitInfo;
   class IndexStoreLibraryProvider;
 
+constexpr const char *IncompleteImportError = "incomplete index store import";
+
 struct CreationOptions {
   indexstore::IndexStoreCreationOptions indexStoreOptions;
   bool useExplicitOutputUnits = false;
@@ -51,6 +53,8 @@ struct CreationOptions {
   bool readonly = false;
   bool enableOutOfDateFileWatching = false;
   bool listenToUnitEvents = true;
+  bool verified = false;
+  Optional<std::vector<std::string>> verifiedExpectedUnitNames;
 };
 
 class INDEXSTOREDB_EXPORT IndexSystem {

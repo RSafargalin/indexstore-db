@@ -44,12 +44,12 @@ namespace index {
 class SymbolIndex {
 public:
   SymbolIndex(db::DatabaseRef dbase, indexstore::IndexStoreRef indexStore,
-              std::shared_ptr<FileVisibilityChecker> visibilityChecker);
+              std::shared_ptr<FileVisibilityChecker> visibilityChecker, bool verified = false);
   ~SymbolIndex();
 
   db::DatabaseRef getDBase() const;
 
-  void importSymbols(db::ImportTransaction &Import, SymbolDataProviderRef Provider);
+  bool importSymbols(db::ImportTransaction &Import, SymbolDataProviderRef Provider);
 
   void printStats(raw_ostream &OS);
 

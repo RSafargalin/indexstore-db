@@ -212,6 +212,14 @@ INDEXSTOREDB_PUBLIC void
 indexstoredb_creation_options_use_explicit_output_units(indexstoredb_creation_options_t _Nonnull options,
                                                             bool useExplicitOutputUnits);
 
+INDEXSTOREDB_PUBLIC void
+indexstoredb_creation_options_verified(indexstoredb_creation_options_t _Nonnull options, bool verified);
+
+/// The exact names expected in a verified initial import. Copies the supplied names.
+INDEXSTOREDB_PUBLIC void
+indexstoredb_creation_options_verified_unit_names(indexstoredb_creation_options_t _Nonnull options,
+    const char * _Nonnull const * _Nullable names, size_t count);
+
 /// Creates an index for the given raw index data in \p storePath.
 ///
 /// The resulting index must be released using \c indexstoredb_release.
@@ -389,6 +397,17 @@ INDEXSTOREDB_PUBLIC _Nonnull
 indexstoredb_symbol_location_t
 indexstoredb_symbol_occurrence_location(_Nonnull indexstoredb_symbol_occurrence_t);
 
+INDEXSTOREDB_PUBLIC const char *_Nonnull
+indexstoredb_symbol_occurrence_unit_name(indexstoredb_symbol_occurrence_t _Nonnull occur);
+
+/// Returns the raw provider record name in verified mode, or an empty string.
+/// The result has the same lifetime as the occurrence.
+INDEXSTOREDB_PUBLIC const char *_Nonnull
+indexstoredb_symbol_occurrence_record_name(indexstoredb_symbol_occurrence_t _Nonnull occur);
+
+INDEXSTOREDB_PUBLIC const char *_Nonnull
+indexstoredb_symbol_occurrence_target(indexstoredb_symbol_occurrence_t _Nonnull occur);
+
 /// Returns the path of the given symbol location.
 ///
 /// The string has the same lifetime as the \c indexstoredb_symbol_location_t.
@@ -435,6 +454,9 @@ indexstoredb_release(_Nonnull indexstoredb_object_t);
 /// The string has the same lifetime as the \c indexstoredb_error_t.
 INDEXSTOREDB_PUBLIC const char * _Nonnull
 indexstoredb_error_get_description(_Nonnull indexstoredb_error_t);
+
+INDEXSTOREDB_PUBLIC bool
+indexstoredb_error_is_incomplete_import(_Nonnull indexstoredb_error_t);
 
 /// Destroys the given error.
 INDEXSTOREDB_PUBLIC void

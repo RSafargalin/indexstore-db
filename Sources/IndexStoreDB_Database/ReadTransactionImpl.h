@@ -52,7 +52,7 @@ public:
   /// `unitFilter` returns `true` if the unit should be included, `false` if it should be ignored.
   bool getProviderFileCodeReferences(IDCode provider,
     function_ref<bool(IDCode unitCode)> unitFilter,
-    function_ref<bool(IDCode pathCode, IDCode unitCode, llvm::sys::TimePoint<> modTime, IDCode moduleNameCode, bool isSystem)> receiver);
+    function_ref<bool(IDCode pathCode, IDCode unitCode, llvm::sys::TimePoint<> modTime, IDCode moduleNameCode, bool isSystem)> receiver, bool preserveUnits = false);
   /// `unitFilter` returns `true` if the unit should be included, `false` if it should be ignored.
   bool foreachProviderAndFileCodeReference(function_ref<bool(IDCode unitCode)> unitFilter,
     function_ref<bool(IDCode provider, IDCode pathCode, IDCode unitCode, llvm::sys::TimePoint<> modTime, IDCode moduleNameCode, bool isSystem)> receiver);
@@ -103,7 +103,7 @@ public:
   bool foreachRootUnitOfFile(IDCode filePathCode,
                              function_ref<bool(const UnitInfo &unitInfo)> receiver);
   bool foreachRootUnitOfUnit(IDCode unitCode,
-                             function_ref<bool(const UnitInfo &unitInfo)> receiver);
+                             function_ref<bool(const UnitInfo &unitInfo)> receiver, bool verified = false);
   void getDirectDependentUnits(IDCode unitCode, SmallVectorImpl<IDCode> &units);
 
   // Get info about whole databases.
@@ -115,7 +115,7 @@ private:
   CanonicalFilePath getFilePathFromValue(lmdb::val &filePathValue);
   void collectRootUnits(IDCode unitCode,
                         SmallVectorImpl<UnitInfo> &rootUnits,
-                        std::unordered_set<IDCode> &visited);
+                        std::unordered_set<IDCode> &visited, bool verified = false);
 };
 
 } // namespace db

@@ -269,6 +269,8 @@ class SymbolOccurrence {
   SymbolLocation SymLoc;
   SymbolProviderKind ProviderKind;
   std::string Target;
+  std::string UnitName;
+  std::string RecordName;
   SmallVector<SymbolRelation, 3> Relations;
 
 public:
@@ -277,12 +279,14 @@ public:
                    SymbolLocation SymLoc,
                    SymbolProviderKind providerKind,
                    std::string Target,
-                   ArrayRef<SymbolRelation> Relations)
+                   ArrayRef<SymbolRelation> Relations, std::string UnitName = {}, std::string RecordName = {})
   : Sym(std::move(Sym)),
     Roles(Roles),
     SymLoc(std::move(SymLoc)),
     ProviderKind(providerKind),
     Target(Target),
+    UnitName(std::move(UnitName)),
+    RecordName(std::move(RecordName)),
     Relations(Relations.begin(), Relations.end()) {}
 
   SymbolProviderKind getSymbolProviderKind() const { return ProviderKind; }
@@ -290,6 +294,8 @@ public:
   SymbolRoleSet getRoles() const { return Roles; }
   const SymbolLocation &getLocation() const { return SymLoc; }
   const std::string &getTarget() const { return Target; }
+  const std::string &getUnitName() const { return UnitName; }
+  const std::string &getRecordName() const { return RecordName; }
   ArrayRef<SymbolRelation> getRelations() const { return Relations; }
 
   bool isCanonical() const {

@@ -3,11 +3,66 @@
 // See https://swift.org/LICENSE.txt for license information.
 
 #include "CursorFaults.h"
+#include <IndexStoreDB_CIndexStoreDB/CIndexStoreDB.h>
 #include <IndexStoreDB_Database/Database.h>
-#include <IndexStoreDB_LLVMSupport/llvm_ADT_StringRef.h>
+#include <IndexStoreDB_Index/IndexSystem.h>
+#include <IndexStoreDB_Index/IndexSystemDelegate.h>
+#include <IndexStoreDB_Index/IndexStoreLibraryProvider.h>
 #include <lmdb.h>
+#include <cstdio>
 
 using namespace IndexStoreDB;
+using namespace IndexStoreDB::index;
+
+namespace {
+class TestLibraryProvider final : public IndexStoreLibraryProvider {
+  IndexStoreLibraryRef Library;
+public:
+  explicit TestLibraryProvider(IndexStoreLibraryRef library) : Library(std::move(library)) {}
+  IndexStoreLibraryRef getLibraryForStorePath(StringRef) override { return Library; }
+};
+}
+
+void *createTestingIndex(const char *storePath, const char *databasePath,
+                         const char *libraryPath, bool verified, bool readonly,
+                         const char *visibleMainFile, size_t initialMapSize,
+                         const char *const *names, size_t nameCount) {
+  try {
+    std::string error;
+    auto library = loadIndexStoreLibrary(libraryPath, error);
+    if (!library)
+      return nullptr;
+    CreationOptions options;
+    options.wait = !readonly;
+    options.listenToUnitEvents = false;
+    options.verified = verified;
+    options.readonly = readonly;
+    if (verified && !readonly) {
+      std::vector<std::string> expected;
+      for (size_t i = 0; i < nameCount; ++i)
+        expected.emplace_back(names[i]);
+      options.verifiedExpectedUnitNames = std::move(expected);
+    }
+    llvm::Optional<size_t> size;
+    if (initialMapSize)
+      size = initialMapSize;
+    auto index = IndexSystem::create(storePath, databasePath,
+        std::make_shared<TestLibraryProvider>(library),
+        std::make_shared<IndexSystemDelegate>(), options, size, error);
+    if (!index) {
+      std::fprintf(stderr, "%s\n", error.c_str());
+      return nullptr;
+    }
+    if (visibleMainFile) {
+      StringRef path(visibleMainFile);
+      index->registerMainFiles(path, "test");
+    }
+    return indexstoredb_index_create_from_existing(&index);
+  } catch (const std::exception &error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return nullptr;
+  }
+}
 
 bool removeUnitMetadata(const char *databasePath, const char *unitName) {
   MDB_env *env = nullptr;

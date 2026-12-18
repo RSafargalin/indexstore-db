@@ -55,7 +55,7 @@ public:
   void addUnitOutFilePaths(ArrayRef<StringRef> filePaths);
   void removeUnitOutFilePaths(ArrayRef<StringRef> filePaths);
 
-  bool isUnitVisible(const db::UnitInfo &unitInfo, db::ReadTransaction &reader);
+  bool isUnitVisible(const db::UnitInfo &unitInfo, db::ReadTransaction &reader, bool verified = false);
 };
 
 } // namespace index

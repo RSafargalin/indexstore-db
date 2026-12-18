@@ -261,6 +261,15 @@ bool IndexSystemImpl::init(StringRef StorePath,
   this->DBasePath = dbasePath;
   this->DelegateWrap = std::make_shared<AsyncIndexDelegate>(Delegate);
 
+  if (options.verified && !options.readonly && llvm::sys::fs::exists(dbasePath)) {
+    std::error_code ec;
+    llvm::sys::fs::directory_iterator begin(dbasePath, ec), end;
+    if (ec || begin != end) {
+      Error = "verified import requires an empty database directory";
+      return true;
+    }
+  }
+
   auto dbase = db::Database::create(dbasePath, options.readonly, initialDBSize, Error);
   if (!dbase)
     return true;
@@ -286,7 +295,7 @@ bool IndexSystemImpl::init(StringRef StorePath,
   auto canonPathCache = std::make_shared<CanonicalPathCache>();
 
   this->VisibilityChecker = std::make_shared<FileVisibilityChecker>(dbase, canonPathCache, options.useExplicitOutputUnits);
-  this->SymIndex = std::make_shared<SymbolIndex>(dbase, idxStore, this->VisibilityChecker);
+  this->SymIndex = std::make_shared<SymbolIndex>(dbase, idxStore, this->VisibilityChecker, options.verified);
   this->PathIndex = std::make_shared<FilePathIndex>(dbase, idxStore, this->VisibilityChecker,
                                                     canonPathCache);
   this->IndexStore = IndexDatastore::create(idxStore,

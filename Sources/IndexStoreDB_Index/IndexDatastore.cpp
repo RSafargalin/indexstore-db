@@ -104,6 +104,9 @@ class StoreUnitRepo : public std::enable_shared_from_this<StoreUnitRepo> {
   SymbolIndexRef SymIndex;
   const bool UseExplicitOutputUnits;
   const bool EnableOutOfDateFileWatching;
+  const bool VerifiedImport;
+  const std::unordered_set<std::string> ExpectedUnits;
+  std::atomic<bool> ImportFailed{false};
   std::shared_ptr<IndexSystemDelegate> Delegate;
   std::shared_ptr<CanonicalPathCache> CanonPathCache;
 
@@ -118,16 +121,21 @@ class StoreUnitRepo : public std::enable_shared_from_this<StoreUnitRepo> {
 
 public:
   StoreUnitRepo(IndexStoreRef IdxStore, SymbolIndexRef SymIndex,
-                bool useExplicitOutputUnits, bool enableOutOfDateFileWatching,
+                bool useExplicitOutputUnits, bool enableOutOfDateFileWatching, bool verifiedImport,
+                std::unordered_set<std::string> expectedUnits,
                 std::shared_ptr<IndexSystemDelegate> Delegate,
                 std::shared_ptr<CanonicalPathCache> canonPathCache)
   : IdxStore(IdxStore),
     SymIndex(std::move(SymIndex)),
     UseExplicitOutputUnits(useExplicitOutputUnits),
     EnableOutOfDateFileWatching(enableOutOfDateFileWatching),
+    VerifiedImport(verifiedImport),
+    ExpectedUnits(std::move(expectedUnits)),
     Delegate(std::move(Delegate)),
     CanonPathCache(std::move(canonPathCache)) {
   }
+
+  bool importFailed() const { return ImportFailed.load(); }
 
   void onFilesChange(std::vector<UnitEventInfo> evts,
                      std::shared_ptr<UnitProcessingSession> processSession,
@@ -439,6 +447,7 @@ void StoreUnitRepo::onFilesChange(std::vector<UnitEventInfo> evts,
         }
       });
     } catch (const std::exception &error) {
+      ImportFailed = true;
       LOG_WARN_FUNC("unit import failed: " << error.what());
     }
 
@@ -468,6 +477,8 @@ void StoreUnitRepo::registerUnit(StringRef unitName, bool isInitialScan, std::sh
     } else {
       LOG_WARN_FUNC("error getting mod time for unit '" << unitName << "':" << Error);
     }
+    if (!UseExplicitOutputUnits)
+      ImportFailed = true;
     return;
   }
   auto unitModTime = toTimePoint(optModTime.getValue());
@@ -513,7 +524,10 @@ void StoreUnitRepo::registerUnit(StringRef unitName, bool isInitialScan, std::sh
     if (Reader.isInvalid())
       return true;
 
-    SymbolProviderKind symProviderKind = getSymbolProviderKindFromIdentifer(Reader.getProviderIdentifier()).getValue();
+    auto providerKind = getSymbolProviderKindFromIdentifer(Reader.getProviderIdentifier());
+    if (!providerKind)
+      return true;
+    SymbolProviderKind symProviderKind = providerKind.getValue();
     optIsSystem = Reader.isSystemUnit();
     unitImport.setIsSystemUnit(optIsSystem.getValue());
     unitImport.setSymbolProviderKind(symProviderKind);
@@ -543,17 +557,22 @@ void StoreUnitRepo::registerUnit(StringRef unitName, bool isInitialScan, std::sh
       std::string ModuleName;
     };
     SmallVector<UnitDependencyInfo, 16> dependencies;
-    Reader.foreachDependency([&](IndexUnitDependency Dep)->bool {
+    bool dependenciesComplete = Reader.foreachDependency([&](IndexUnitDependency Dep)->bool {
       dependencies.push_back(UnitDependencyInfo{Dep.getKind(), Dep.isSystem(), Dep.getFilePath(), Dep.getName(), Dep.getModuleName()});
       return true;
     });
+    if (!dependenciesComplete && VerifiedImport)
+      return true;
 
     for (const UnitDependencyInfo &dep : dependencies) {
       switch (dep.Kind) {
         case IndexUnitDependency::DependencyKind::Record: {
           CanonicalFilePath CanonPath = CanonPathCache->getCanonicalPath(dep.FilePath, WorkDir);
-          if (CanonPath.empty())
+          if (CanonPath.empty() || dep.Name.empty()) {
+            if (VerifiedImport)
+              return true;
             break;
+          }
 
           if (!dep.IsSystem)
             UserFileDepends.push_back(CanonPath);
@@ -575,10 +594,13 @@ void StoreUnitRepo::registerUnit(StringRef unitName, bool isInitialScan, std::sh
           auto Rec = StoreSymbolRecord::create(IdxStore, recordName, providerCode, symProviderKind, /*fileRefs=*/None);
           if (!Rec) {
             LOG_WARN_FUNC("error creating store symbol record: " << Error);
+            if (VerifiedImport)
+              return true;
             break;
           }
 
-          SymIndex->importSymbols(import, Rec);
+          if (!SymIndex->importSymbols(import, Rec) && VerifiedImport)
+            return true;
           break;
         }
 
@@ -608,8 +630,10 @@ void StoreUnitRepo::registerUnit(StringRef unitName, bool isInitialScan, std::sh
     return false;
   };
 
-  if (importUnit())
-    return; // error occurred;
+  if (importUnit()) {
+    ImportFailed = true;
+    return;
+  }
 
   if (Delegate) {
     if (!StoreUnitInfoOpt.hasValue()) {
@@ -772,11 +796,19 @@ void StoreUnitRepo::pollForUnitChangesAndWait(bool isInitialScan) {
 
     std::swap(knownUnits, pollUnitsState.knownUnits);
 
+    std::unordered_set<std::string> enumerated;
     bool complete = IdxStore->foreachUnit(/*sort=*/false, [&](StringRef unitName) {
+      if (VerifiedImport && (!ExpectedUnits.count(unitName.str()) || !enumerated.insert(unitName.str()).second)) {
+        ImportFailed = true;
+        return false;
+      }
       std::string error;
       auto optModTime = IdxStore->getUnitModificationTime(unitName, error);
       if (!optModTime) {
         LOG_WARN_FUNC("error getting mod time for unit '" << unitName << "':" << error);
+        ImportFailed = true;
+        if (VerifiedImport)
+          return false;
         // A present but unreadable unit must not prevent other units from importing.
         auto known = knownUnits.find(unitName);
         if (known != knownUnits.end())
@@ -796,6 +828,14 @@ void StoreUnitRepo::pollForUnitChangesAndWait(bool isInitialScan) {
 
       return true;
     });
+
+    if (!complete || (VerifiedImport && (ImportFailed || enumerated.size() != ExpectedUnits.size()))) {
+      ImportFailed = true;
+      if (VerifiedImport) {
+        pollUnitsState.knownUnits = std::move(knownUnits);
+        return;
+      }
+    }
 
     for (const auto &known : knownUnits) {
       if (foundUnits.count(known.getKey()) != 0)
@@ -1094,7 +1134,27 @@ bool IndexDatastoreImpl::init(IndexStoreRef idxStore,
   if (Options.readonly)
     return false;
 
-  auto UnitRepo = std::make_shared<StoreUnitRepo>(this->IdxStore, SymIndex, Options.useExplicitOutputUnits, Options.enableOutOfDateFileWatching, Delegate, CanonPathCache);
+  if (Options.verified && (!Options.wait || Options.listenToUnitEvents || Options.useExplicitOutputUnits)) {
+    Error = "verified import requires a synchronous full scan without unit event listening";
+    return true;
+  }
+
+  std::unordered_set<std::string> expectedUnits;
+  if (Options.verified) {
+    if (!Options.verifiedExpectedUnitNames) {
+      Error = "verified import requires expected unit names";
+      return true;
+    }
+    for (const auto &name : *Options.verifiedExpectedUnitNames) {
+      if (name.empty() || !expectedUnits.insert(name).second) {
+        Error = "verified import requires unique, nonempty unit names";
+        return true;
+      }
+    }
+  }
+
+  auto UnitRepo = std::make_shared<StoreUnitRepo>(this->IdxStore, SymIndex, Options.useExplicitOutputUnits,
+      Options.enableOutOfDateFileWatching, Options.verified, std::move(expectedUnits), Delegate, CanonPathCache);
   std::weak_ptr<StoreUnitRepo> WeakUnitRepo = UnitRepo;
   bool waitUntilDoneInitializing = Options.wait;
   auto eventsDeque = std::make_shared<UnitEventInfoDeque>();
@@ -1127,6 +1187,10 @@ bool IndexDatastoreImpl::init(IndexStoreRef idxStore,
     pollForUnitChangesAndWait(/*isInitialScan=*/true);
   }
 
+  if (Options.verified && this->UnitRepo->importFailed()) {
+    Error = IncompleteImportError;
+    return true;
+  }
   return false;
 }
 

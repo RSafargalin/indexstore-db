@@ -19,13 +19,20 @@ public struct SymbolOccurrence: Equatable {
   public var roles: SymbolRole
   public var symbolProvider: SymbolProviderKind
   public var relations: [SymbolRelation]
+  public var unitName: String?
+  /// The raw record identifier for a verified provider/file/unit occurrence.
+  public var recordName: String?
+  public var target: String?
 
-  public init(symbol: Symbol, location: SymbolLocation, roles: SymbolRole, symbolProvider: SymbolProviderKind, relations: [SymbolRelation] = []) {
+  public init(symbol: Symbol, location: SymbolLocation, roles: SymbolRole, symbolProvider: SymbolProviderKind, relations: [SymbolRelation] = [], unitName: String? = nil, target: String? = nil, recordName: String? = nil) {
     self.symbol = symbol
     self.location = location
     self.roles = roles
     self.symbolProvider = symbolProvider
     self.relations = relations
+    self.unitName = unitName
+    self.target = target
+    self.recordName = recordName
   }
 }
 
@@ -70,12 +77,17 @@ extension SymbolOccurrence {
       return true
     }
 
+    let unitName = String(cString: indexstoredb_symbol_occurrence_unit_name(value))
+    let recordName = String(cString: indexstoredb_symbol_occurrence_record_name(value))
     self.init(
       symbol: Symbol(indexstoredb_symbol_occurrence_symbol(value)),
       location: SymbolLocation(indexstoredb_symbol_occurrence_location(value)),
       roles: SymbolRole(rawValue: indexstoredb_symbol_occurrence_roles(value)),
       symbolProvider: SymbolProviderKind(indexstoredb_symbol_occurrence_symbol_provider_kind(value)),
-      relations: relations)
+      relations: relations,
+      unitName: unitName.isEmpty ? nil : unitName,
+      target: unitName.isEmpty ? nil : String(cString: indexstoredb_symbol_occurrence_target(value)),
+      recordName: recordName.isEmpty ? nil : recordName)
   }
 }
 

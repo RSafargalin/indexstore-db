@@ -153,6 +153,20 @@ indexstoredb_creation_options_use_explicit_output_units(indexstoredb_creation_op
   options->useExplicitOutputUnits = useExplicitOutputUnits;
 }
 
+void
+indexstoredb_creation_options_verified(indexstoredb_creation_options_t c_options, bool verified) {
+  static_cast<CreationOptions *>(c_options)->verified = verified;
+}
+
+void indexstoredb_creation_options_verified_unit_names(indexstoredb_creation_options_t c_options,
+                                                       const char *const *names, size_t count) {
+  std::vector<std::string> expected;
+  expected.reserve(count);
+  for (size_t i = 0; i < count; ++i)
+    expected.emplace_back(names[i]);
+  static_cast<CreationOptions *>(c_options)->verifiedExpectedUnitNames = std::move(expected);
+}
+
 indexstoredb_index_t
 indexstoredb_index_create(const char *storePath, const char *databasePath,
                           indexstore_library_provider_t libProvider,
@@ -501,6 +515,18 @@ indexstoredb_symbol_occurrence_roles(indexstoredb_symbol_occurrence_t occur) {
   return (uint64_t)value->getRoles();
 }
 
+const char *indexstoredb_symbol_occurrence_unit_name(indexstoredb_symbol_occurrence_t occur) {
+  return reinterpret_cast<SymbolOccurrence *>(occur)->getUnitName().c_str();
+}
+
+const char *indexstoredb_symbol_occurrence_record_name(indexstoredb_symbol_occurrence_t occur) {
+  return reinterpret_cast<SymbolOccurrence *>(occur)->getRecordName().c_str();
+}
+
+const char *indexstoredb_symbol_occurrence_target(indexstoredb_symbol_occurrence_t occur) {
+  return reinterpret_cast<SymbolOccurrence *>(occur)->getTarget().c_str();
+}
+
 indexstoredb_symbol_location_t indexstoredb_symbol_occurrence_location(
     indexstoredb_symbol_occurrence_t occur) {
   auto value = (SymbolOccurrence *)occur;
@@ -557,6 +583,10 @@ void
 indexstoredb_release(indexstoredb_object_t obj) {
   if (obj)
     ((ObjectBase *)obj)->Release();
+}
+
+bool indexstoredb_error_is_incomplete_import(indexstoredb_error_t error) {
+  return ((IndexStoreDBError *)error)->message == IncompleteImportError;
 }
 
 const char *

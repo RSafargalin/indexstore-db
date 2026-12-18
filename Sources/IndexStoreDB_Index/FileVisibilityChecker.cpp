@@ -84,7 +84,7 @@ void FileVisibilityChecker::removeUnitOutFilePaths(ArrayRef<StringRef> filePaths
   UnitVisibilityCache.clear();
 }
 
-bool FileVisibilityChecker::isUnitVisible(const db::UnitInfo &unitInfo, db::ReadTransaction &reader) {
+bool FileVisibilityChecker::isUnitVisible(const db::UnitInfo &unitInfo, db::ReadTransaction &reader, bool verified) {
   if (unitInfo.isInvalid())
     return false;
 
@@ -105,19 +105,22 @@ bool FileVisibilityChecker::isUnitVisible(const db::UnitInfo &unitInfo, db::Read
     return visibleCheck(unitInfo);
   }
 
-  auto cached = UnitVisibilityCache.find(unitInfo.UnitCode);
-  if (cached != UnitVisibilityCache.end())
-    return cached->second;
+  if (!verified) {
+    auto cached = UnitVisibilityCache.find(unitInfo.UnitCode);
+    if (cached != UnitVisibilityCache.end())
+      return cached->second;
+  }
 
   bool isVisible = false;
   bool complete = reader.foreachRootUnitOfUnit(unitInfo.UnitCode, [&](const UnitInfo &unitInfo) -> bool {
     if (visibleCheck(unitInfo))
       isVisible = true;
     return true;
-  });
+  }, verified);
   if (!complete)
     throw std::runtime_error("incomplete unit visibility traversal");
 
-  UnitVisibilityCache.emplace(unitInfo.UnitCode, isVisible);
+  if (!verified)
+    UnitVisibilityCache.emplace(unitInfo.UnitCode, isVisible);
   return isVisible;
 }

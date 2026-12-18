@@ -210,6 +210,7 @@ class OccurrenceConverter {
   function_ref<bool(SymbolOccurrenceRef Occur)> Receiver;
   std::vector<FileAndTarget> FileAndTargetRefs;
   SymbolProviderKind SymProviderKind;
+  std::string RecordName;
 
 public:
   OccurrenceConverter(StoreSymbolRecord &SymRecord,
@@ -217,6 +218,7 @@ public:
     : Receiver(std::move(Receiver)) {
       FileAndTargetRefs = SymRecord.getSourceFileReferencesAndTargets();
       SymProviderKind = SymRecord.getProviderKind();
+      RecordName = SymRecord.getName().str();
     }
 
   bool operator()(IndexRecordOccurrence RecSym) {
@@ -235,9 +237,10 @@ public:
       SymbolLocation SymLoc(FileRef.Path, LineCol.first, LineCol.second);
       auto Occur = std::make_shared<SymbolOccurrence>(Sym, OccurRoles,
                                                       std::move(SymLoc),
-                                                      SymProviderKind,
+                                                      FileRef.UnitName.empty() ? SymProviderKind : FileRef.ProviderKind,
                                                       FileRef.Target,
-                                                      Relations);
+                                                      Relations, FileRef.UnitName,
+                                                      FileRef.UnitName.empty() ? std::string() : RecordName);
       bool Continue = Receiver(std::move(Occur));
       if (!Continue)
         return false;

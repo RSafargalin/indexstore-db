@@ -72,10 +72,15 @@ public final class IndexStoreDB {
   ///   * readonly: If `true`, read an existing database, but do not create or modify.
   ///   * enableOutOfDateFileWatching: If `true`, enables the mechanism for detecting out-of-date units and sending notications via a delegate event.
   ///   Note that this mechanism uses additional CPU & memory resources.
-  ///   * listenToUnitEvents: Only `true` is supported outside unit tests. Setting to `false`
-  ///     disables reading or updating from the index store unless `pollForUnitChangesAndWait()`
-  ///     is called.
+  ///   * listenToUnitEvents: Ordinary writable indexes normally listen to events. With
+  ///     listening disabled, ordinary updates require `pollForUnitChangesAndWait()`.
+  ///     A writable verified index requires `false` and a synchronous initial scan.
   ///   * prefixMappings: Path mappings to use (if supported) to remap paths in the index data to paths on the local machine.
+  ///   * verified: Preserve each provider/file/unit association on reads. For a writable
+  ///     database, require an empty database directory and a synchronous full scan.
+  ///     Creation fails if import is incomplete.
+  ///   * verifiedUnitNames: The independently observed exact unit names required for a
+  ///     writable verified import. Read-only and ordinary opens need no expected names.
   public init(
     storePath: String,
     databasePath: String,
@@ -86,7 +91,9 @@ public final class IndexStoreDB {
     readonly: Bool = false,
     enableOutOfDateFileWatching: Bool = false,
     listenToUnitEvents: Bool = true,
-    prefixMappings: [PathMapping] = []
+    prefixMappings: [PathMapping] = [],
+    verified: Bool = false,
+    verifiedUnitNames: [String]? = nil
   ) throws {
     self.delegate = delegate
 
@@ -101,6 +108,15 @@ public final class IndexStoreDB {
     defer { indexstoredb_creation_options_dispose(options) }
     indexstoredb_creation_options_use_explicit_output_units(options, useExplicitOutputUnits)
     indexstoredb_creation_options_wait(options, wait)
+    indexstoredb_creation_options_verified(options, verified)
+    if let verifiedUnitNames {
+      guard verifiedUnitNames.allSatisfy({ !$0.isEmpty && !$0.utf8.contains(0) }) else {
+        throw IndexStoreDBError.create("invalid expected unit name")
+      }
+      let names = verifiedUnitNames.map { UnsafePointer($0.withCString(strdup)!) }
+      defer { for name in names { free(UnsafeMutablePointer(mutating: name)) } }
+      indexstoredb_creation_options_verified_unit_names(options, names, names.count)
+    }
     indexstoredb_creation_options_readonly(options, readonly)
     indexstoredb_creation_options_enable_out_of_date_file_watching(options, enableOutOfDateFileWatching)
     indexstoredb_creation_options_listen_to_unit_events(options, listenToUnitEvents)
@@ -119,6 +135,9 @@ public final class IndexStoreDB {
       options, &error
     ) else {
       defer { indexstoredb_error_dispose(error) }
+      if let error, indexstoredb_error_is_incomplete_import(error) {
+        throw IndexStoreDBError.incompleteImport
+      }
       throw IndexStoreDBError.create(error?.description ?? "unknown")
     }
 
@@ -224,8 +243,10 @@ public final class IndexStoreDB {
     return result
   }
 
-  /// Traverses canonical occurrences with the exact UTF-8 name. Returns true on
-  /// complete traversal. A receiver stop, invalid name, or read failure returns false.
+  /// Traverses canonical occurrences with the exact UTF-8 name. In verified mode,
+  /// every matching declaration and definition is visited, including definitions
+  /// without a canonical declaration. Returns true on complete traversal. A receiver
+  /// stop, invalid name, or read failure returns false.
   @discardableResult public func forEachCanonicalSymbolOccurrence(byName: String, body: (SymbolOccurrence) -> Bool) -> Bool {
     guard !byName.utf8.contains(0) else { return false }
     return withoutActuallyEscaping(body) { body in
