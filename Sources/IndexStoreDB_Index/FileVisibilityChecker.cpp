@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "FileVisibilityChecker.h"
+#include <stdexcept>
 #include <IndexStoreDB_Database/ReadTransaction.h>
 #include <IndexStoreDB_Support/Path.h>
 
@@ -104,19 +105,19 @@ bool FileVisibilityChecker::isUnitVisible(const db::UnitInfo &unitInfo, db::Read
     return visibleCheck(unitInfo);
   }
 
-  auto pair = UnitVisibilityCache.insert(std::make_pair(unitInfo.UnitCode, false));
-  bool &isVisible = pair.first->second;
-  bool isNew = pair.second;
-  if (!isNew) {
-    return isVisible;
-  }
+  auto cached = UnitVisibilityCache.find(unitInfo.UnitCode);
+  if (cached != UnitVisibilityCache.end())
+    return cached->second;
 
-  reader.foreachRootUnitOfUnit(unitInfo.UnitCode, [&](const UnitInfo &unitInfo) -> bool {
-    if (visibleCheck(unitInfo)) {
+  bool isVisible = false;
+  bool complete = reader.foreachRootUnitOfUnit(unitInfo.UnitCode, [&](const UnitInfo &unitInfo) -> bool {
+    if (visibleCheck(unitInfo))
       isVisible = true;
-      return false;
-    }
     return true;
   });
+  if (!complete)
+    throw std::runtime_error("incomplete unit visibility traversal");
+
+  UnitVisibilityCache.emplace(unitInfo.UnitCode, isVisible);
   return isVisible;
 }

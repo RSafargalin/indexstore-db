@@ -51,7 +51,12 @@ let package = Package(
 
     .testTarget(
       name: "IndexStoreDBTests",
-      dependencies: ["IndexStoreDB", "ISDBTestSupport"]),
+      dependencies: ["IndexStoreDB", "ISDBTestSupport", "IndexStoreDBFaultSupport"]),
+    .target(
+      name: "IndexStoreDBFaultSupport",
+      dependencies: ["IndexStoreDB_Database", .product(name: "CLMDB", package: "swift-lmdb")],
+      path: "Tests/IndexStoreDBFaultSupport",
+      cSettings: [.define("INDEXSTOREDB_TEST_FAILURES", .when(configuration: .debug))]),
 
     // MARK: Swift Test Infrastructure
 
@@ -106,7 +111,8 @@ let package = Package(
       ],
       exclude: [
         "CMakeLists.txt",
-      ]),
+      ],
+      cxxSettings: [.define("INDEXSTOREDB_TEST_FAILURES", .when(configuration: .debug))]),
 
     // Core index types.
     .target(

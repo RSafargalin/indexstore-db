@@ -61,15 +61,18 @@ bool ReadTransaction::Implementation::lookupProvidersForUSR(IDCode usrCode, Symb
 
   size_t numItems = cursorUSR.count();
   if (numItems == 1) {
-    const ProviderForUSRData &entry = *(ProviderForUSRData*)value.data();
+    if (value.size() != sizeof(ProviderForUSRData))
+      throw std::runtime_error("invalid provider metadata");
+    ProviderForUSRData entry;
+    memcpy(&entry, value.data(), sizeof(entry));
     return handleEntry(entry);
   } else {
     // The first one is returned again with MDB_NEXT_MULTIPLE.
     while (cursorUSR.get(key, value, MDB_NEXT_MULTIPLE)) {
-      assert(value.size() % sizeof(ProviderForUSRData) == 0);
-      ProviderForUSRData *entryPtr = (ProviderForUSRData*)value.data();
-      size_t entryCount = value.size() / sizeof(ProviderForUSRData);
-      auto entries = llvm::makeArrayRef(entryPtr, entryCount);
+      if (value.size() % sizeof(ProviderForUSRData) != 0)
+        throw std::runtime_error("invalid provider metadata");
+      SmallVector<ProviderForUSRData, 16> entries(value.size() / sizeof(ProviderForUSRData));
+      memcpy(entries.data(), value.data(), value.size());
       for (auto &entry : entries) {
         bool cont = handleEntry(entry);
         if (!cont)
@@ -174,6 +177,8 @@ static bool passFileReferencesForProviderCursor(lmdb::val &key,
         if (unitFilter(entry.UnitCode)) {
           currModTime = modTime;
           currUnitCode = entry.UnitCode;
+          currModuleNameCode = entry.ModuleNameCode;
+          currIsSystem = entry.IsSystem;
         }
       }
     } else {
@@ -239,6 +244,8 @@ static bool passMultipleIDCodes(lmdb::cursor &cursor, lmdb::val &key, lmdb::val 
                                 llvm::function_ref<bool(ArrayRef<IDCode> codes)> receiver) {
   size_t numItems = cursor.count();
   if (numItems == 1) {
+    if (value.size() != sizeof(IDCode))
+      throw std::runtime_error("invalid symbol lookup metadata");
     IDCode usrCode;
     memcpy(&usrCode, value.data(), sizeof(usrCode));
     if (!receiver(usrCode))
@@ -246,7 +253,8 @@ static bool passMultipleIDCodes(lmdb::cursor &cursor, lmdb::val &key, lmdb::val 
   } else {
     // The first one is returned again with MDB_NEXT_MULTIPLE.
     while (cursor.get(key, value, MDB_NEXT_MULTIPLE)) {
-      assert(value.size() % sizeof(IDCode) == 0);
+      if (value.size() % sizeof(IDCode) != 0)
+        throw std::runtime_error("invalid symbol lookup metadata");
       size_t entryCount = value.size() / sizeof(IDCode);
       SmallVector<IDCode, 16> entries(entryCount);
       // Note: the IDCodes in lmdb may be misaligned, so memcpy them to a
@@ -328,6 +336,11 @@ bool ReadTransaction::Implementation::foreachUSRBySymbolName(StringRef name,
   auto &db = DBase->impl();
   auto &dbiNames = db.getDBIUSRsBySymbolName();
   auto cursor = lmdb::cursor::open(Txn, dbiNames);
+
+  if (name.empty())
+    return true;
+  if (name.size() > db.getMaxKeySize())
+    name = name.substr(0, db.getMaxKeySize());
 
   lmdb::val key{name};
   lmdb::val value{};
@@ -507,12 +520,20 @@ bool ReadTransaction::Implementation::getFilePathFromValue(lmdb::val &filePathVa
   StringRef fileName;
   std::tie(dirCode, fileName) = decomposeFilePathValue(filePathValue);
 
+  if (dirCode == IDCode()) {
+    OS << fileName;
+    return true;
+  }
   lmdb::val key{&dirCode, sizeof(dirCode)};
   lmdb::val value{};
-  bool found = dbiDirNames.get(Txn, key, value);
-  if (found)
-    OS << StringRef(value.data(), value.size());
-  OS << llvm::sys::path::get_separator();
+  if (!dbiDirNames.get(Txn, key, value))
+    return false;
+  StringRef directory(value.data(), value.size());
+  if (directory.empty() || makeIDCodeFromString(directory) != dirCode)
+    return false;
+  OS << directory;
+  if (!llvm::sys::path::is_separator(directory.back()))
+    OS << llvm::sys::path::get_separator();
   OS << fileName;
   return true;
 }
@@ -528,6 +549,8 @@ CanonicalFilePath ReadTransaction::Implementation::getFilePathFromValue(lmdb::va
 
 std::pair<IDCode, StringRef> ReadTransaction::Implementation::decomposeFilePathValue(lmdb::val &filePathValue) {
   IDCode dirCode;
+  if (filePathValue.size() <= sizeof(dirCode))
+    throw std::runtime_error("invalid file path metadata");
   memcpy(&dirCode, filePathValue.data(), sizeof(dirCode));
   StringRef fileName = StringRef(filePathValue.data()+sizeof(dirCode), filePathValue.size()-sizeof(dirCode));
   return std::make_pair(dirCode, fileName);

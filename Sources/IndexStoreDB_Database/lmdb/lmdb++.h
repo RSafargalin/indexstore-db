@@ -794,6 +794,10 @@ lmdb::cursor_dbi(MDB_cursor* const cursor) noexcept {
   return ::mdb_cursor_dbi(cursor);
 }
 
+#ifdef INDEXSTOREDB_TEST_FAILURES
+extern "C" int indexstoredb_test_cursor_result(MDB_cursor *cursor, MDB_cursor_op op, int result);
+#endif
+
 /**
  * @throws lmdb::error on failure
  * @see http://symas.com/mdb/doc/group__mdb.html#ga48df35fb102536b32dfbb801a47b4cb0
@@ -803,7 +807,10 @@ lmdb::cursor_get(MDB_cursor* const cursor,
                  MDB_val* const key,
                  MDB_val* const data,
                  const MDB_cursor_op op) {
-  const int rc = ::mdb_cursor_get(cursor, key, data, op);
+  int rc = ::mdb_cursor_get(cursor, key, data, op);
+#ifdef INDEXSTOREDB_TEST_FAILURES
+  rc = indexstoredb_test_cursor_result(cursor, op, rc);
+#endif
   if (rc != MDB_SUCCESS && rc != MDB_NOTFOUND) {
     error::raise("mdb_cursor_get", rc);
   }

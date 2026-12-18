@@ -1,0 +1,34 @@
+// This source file is part of the Swift.org open source project.
+// Licensed under Apache License v2.0 with Runtime Library Exception.
+// See https://swift.org/LICENSE.txt for license information.
+
+#ifndef INDEXSTOREDB_TEST_CURSOR_FAULTS_H
+#define INDEXSTOREDB_TEST_CURSOR_FAULTS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Fail the specified successful cursor operation on the current thread.
+bool failSetKey(unsigned occurrence);
+bool failNextMultiple(unsigned occurrence);
+bool failVisibilityLookup(void);
+void clearCursorFailure(void);
+
+
+// Clear a table in a closed test database while retaining its schema.
+bool clearDatabaseTable(const char *databasePath, const char *table);
+
+bool removeUnitMetadata(const char *databasePath, const char *unitName);
+bool corruptUnitMetadataName(const char *databasePath, const char *unitName);
+size_t databaseMapSize(const char *databasePath);
+int maximumKeySize(const char *databasePath);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

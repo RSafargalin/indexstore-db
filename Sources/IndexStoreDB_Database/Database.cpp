@@ -45,6 +45,36 @@ typedef pid_t indexstorePid_t;
 using namespace IndexStoreDB;
 using namespace IndexStoreDB::db;
 
+#ifdef INDEXSTOREDB_TEST_FAILURES
+namespace {
+thread_local MDB_cursor_op faultOperation = MDB_FIRST;
+thread_local unsigned faultRemaining = 0;
+thread_local int faultError = MDB_CORRUPTED;
+thread_local const char *faultTable = nullptr;
+}
+
+extern "C" void indexstoredb_test_set_cursor_failure(MDB_cursor_op op, unsigned occurrence, int error, const char *table) {
+  faultOperation = op;
+  faultRemaining = occurrence;
+  faultError = error;
+  faultTable = table;
+}
+
+extern "C" int indexstoredb_test_cursor_result(MDB_cursor *cursor, MDB_cursor_op op, int result) {
+  if (result != MDB_SUCCESS || op != faultOperation || !faultRemaining)
+    return result;
+  if (faultTable) {
+    MDB_dbi table;
+    if (mdb_dbi_open(mdb_cursor_txn(cursor), faultTable, 0, &table) != MDB_SUCCESS ||
+        table != mdb_cursor_dbi(cursor))
+      return result;
+  }
+  if (--faultRemaining == 0)
+    return faultError;
+  return result;
+}
+#endif
+
 const unsigned Database::DATABASE_FORMAT_VERSION = 13;
 
 static const char *DeadProcessDBSuffix = "-dead";
@@ -286,7 +316,21 @@ UnitInfo Database::Implementation::getUnitInfo(IDCode unitCode, lmdb::txn &Txn) 
   StringRef unitName;
 
   char *ptr = value.data();
+  if (value.size() < sizeof(infoData))
+    throw std::runtime_error("invalid unit metadata");
   memcpy(&infoData, ptr, sizeof(infoData));
+  size_t remaining = value.size() - sizeof(infoData);
+  auto consume = [&](size_t count, size_t itemSize) {
+    if (count > remaining / itemSize)
+      throw std::runtime_error("invalid unit metadata size");
+    remaining -= count * itemSize;
+  };
+  consume(infoData.FileDependSize, sizeof(IDCode));
+  consume(infoData.UnitDependSize, sizeof(IDCode));
+  consume(infoData.ProviderDependSize, sizeof(UnitInfo::Provider));
+  consume(infoData.NameLength, 1);
+  if (remaining >= alignof(UnitInfoData) || value.size() % alignof(UnitInfoData) != 0)
+    throw std::runtime_error("invalid unit metadata size");
   ptr += sizeof(infoData);
   assert(llvm::alignmentAdjustment(ptr, alignof(IDCode)) == 0 && "misaligned IDCode");
   fileDepends = llvm::makeArrayRef((IDCode*)ptr, infoData.FileDependSize);
@@ -296,6 +340,10 @@ UnitInfo Database::Implementation::getUnitInfo(IDCode unitCode, lmdb::txn &Txn) 
   providerDepends = llvm::makeArrayRef((UnitInfo::Provider*)ptr, infoData.ProviderDependSize);
   ptr += sizeof(UnitInfo::Provider)*providerDepends.size();
   unitName = StringRef(ptr, infoData.NameLength);
+  if (unitName.empty() || makeIDCodeFromString(unitName) != unitCode ||
+      (infoData.SymProviderKind != unsigned(SymbolProviderKind::Clang) &&
+       infoData.SymProviderKind != unsigned(SymbolProviderKind::Swift)))
+    throw std::runtime_error("invalid unit metadata identity");
 
   llvm::sys::TimePoint<> modTime = llvm::sys::TimePoint<>(std::chrono::nanoseconds(infoData.NanoTime));
   return UnitInfo{ unitName, unitCode, modTime,

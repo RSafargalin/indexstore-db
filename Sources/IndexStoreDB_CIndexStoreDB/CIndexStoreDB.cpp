@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <exception>
 #include <IndexStoreDB_CIndexStoreDB/CIndexStoreDB.h>
 #include <IndexStoreDB_CIndexStoreDB/CIndexStoreDB_Internal.h>
 #include <IndexStoreDB_Index/IndexStoreLibraryProvider.h>
@@ -300,11 +301,15 @@ indexstoredb_index_symbol_occurrences_by_usr(
     uint64_t roles,
     indexstoredb_symbol_occurrence_receiver_t receiver)
 {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachSymbolOccurrenceByUSR(usr, (SymbolRoleSet)roles,
-    [&](SymbolOccurrenceRef Occur) -> bool {
-      return receiver((indexstoredb_symbol_occurrence_t)Occur.get());
-    });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachSymbolOccurrenceByUSR(usr, (SymbolRoleSet)roles,
+      [&](SymbolOccurrenceRef Occur) -> bool {
+        return receiver((indexstoredb_symbol_occurrence_t)Occur.get());
+      });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 bool
@@ -314,31 +319,43 @@ indexstoredb_index_related_symbol_occurrences_by_usr(
     uint64_t roles,
     indexstoredb_symbol_occurrence_receiver_t receiver)
 {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachRelatedSymbolOccurrenceByUSR(usr, (SymbolRoleSet)roles,
-    [&](SymbolOccurrenceRef Occur) -> bool {
-      return receiver((indexstoredb_symbol_occurrence_t)Occur.get());
-    });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachRelatedSymbolOccurrenceByUSR(usr, (SymbolRoleSet)roles,
+      [&](SymbolOccurrenceRef Occur) -> bool {
+        return receiver((indexstoredb_symbol_occurrence_t)Occur.get());
+      });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 bool
 indexstoredb_index_symbols_contained_in_file_path(_Nonnull indexstoredb_index_t index,
                                                    const char *_Nonnull path,
                                                    _Nonnull indexstoredb_symbol_receiver_t receiver) {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachSymbolInFilePath(path, [&](SymbolRef Symbol) -> bool {
-    return receiver((indexstoredb_symbol_receiver_t)Symbol.get());
-  });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachSymbolInFilePath(path, [&](SymbolRef Symbol) -> bool {
+      return receiver((indexstoredb_symbol_receiver_t)Symbol.get());
+    });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 bool
 indexstoredb_index_symbol_occurrences_in_file_path(_Nonnull indexstoredb_index_t index,
                                                     const char *_Nonnull path,
                                                     _Nonnull indexstoredb_symbol_occurrence_receiver_t receiver) {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachSymbolOccurrenceInFilePath(path, [&](SymbolOccurrenceRef Occur) -> bool {
-    return receiver((indexstoredb_symbol_occurrence_t)Occur.get());
-  });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachSymbolOccurrenceInFilePath(path, [&](SymbolOccurrenceRef Occur) -> bool {
+      return receiver((indexstoredb_symbol_occurrence_t)Occur.get());
+    });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 const char *
@@ -382,10 +399,14 @@ indexstoredb_symbol_properties(indexstoredb_symbol_t symbol) {
 
 bool
 indexstoredb_index_symbol_names(indexstoredb_index_t index, indexstoredb_symbol_name_receiver receiver) {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachSymbolName([&](StringRef ref) -> bool {
-    return receiver(ref.str().c_str());
-  });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachSymbolName([&](StringRef ref) -> bool {
+      return receiver(ref.str().c_str());
+    });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 bool
@@ -394,10 +415,14 @@ indexstoredb_index_canonical_symbol_occurences_by_name(
   const char *_Nonnull symbolName,
   indexstoredb_symbol_occurrence_receiver_t receiver)
 {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachCanonicalSymbolOccurrenceByName(symbolName, [&](SymbolOccurrenceRef occur) -> bool {
-    return receiver((indexstoredb_symbol_occurrence_t)occur.get());
-  });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachCanonicalSymbolOccurrenceByName(symbolName, [&](SymbolOccurrenceRef occur) -> bool {
+      return receiver((indexstoredb_symbol_occurrence_t)occur.get());
+    });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 bool
@@ -410,17 +435,21 @@ indexstoredb_index_canonical_symbol_occurences_containing_pattern(
   bool ignoreCase,
   indexstoredb_symbol_occurrence_receiver_t receiver)
 {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachCanonicalSymbolOccurrenceContainingPattern(
-    pattern,
-    anchorStart,
-    anchorEnd,
-    subsequence,
-    ignoreCase,
-    [&](SymbolOccurrenceRef occur
-  ) -> bool {
-      return receiver((indexstoredb_symbol_occurrence_t)occur.get());
-  });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachCanonicalSymbolOccurrenceContainingPattern(
+      pattern,
+      anchorStart,
+      anchorEnd,
+      subsequence,
+      ignoreCase,
+      [&](SymbolOccurrenceRef occur
+    ) -> bool {
+        return receiver((indexstoredb_symbol_occurrence_t)occur.get());
+    });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 indexstoredb_symbol_t
@@ -622,10 +651,14 @@ indexstoredb_index_units_containing_file(
   const char *path,
   indexstoredb_unit_info_receiver receiver)
 {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachMainUnitContainingFile(path, [&](const StoreUnitInfo &unitInfo) -> bool {
-    return receiver((indexstoredb_unit_info_receiver)&unitInfo);
-  });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachMainUnitContainingFile(path, [&](const StoreUnitInfo &unitInfo) -> bool {
+      return receiver((indexstoredb_unit_info_receiver)&unitInfo);
+    });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 bool
@@ -634,10 +667,14 @@ indexstoredb_index_files_included_by_file(
   const char *path,
   indexstoredb_file_includes_receiver receiver)
 {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachFileIncludedByFile(path, [&](const CanonicalFilePathRef &sourcePath, unsigned line) -> bool {
-    return receiver(sourcePath.getPath().str().c_str(), line);
-  });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachFileIncludedByFile(path, [&](const CanonicalFilePathRef &sourcePath, unsigned line) -> bool {
+      return receiver(sourcePath.getPath().str().c_str(), line);
+    });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 bool
@@ -646,10 +683,14 @@ indexstoredb_index_files_including_file(
   const char *path,
   indexstoredb_file_includes_receiver receiver)
 {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachFileIncludingFile(path, [&](const CanonicalFilePathRef &sourcePath, unsigned line) -> bool {
-    return receiver(sourcePath.getPath().str().c_str(), line);
-  });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachFileIncludingFile(path, [&](const CanonicalFilePathRef &sourcePath, unsigned line) -> bool {
+      return receiver(sourcePath.getPath().str().c_str(), line);
+    });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 bool
@@ -658,10 +699,14 @@ indexstoredb_index_includes_of_unit(
   const char *unitName,
   indexstoredb_unit_includes_receiver receiver)
 {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachIncludeOfUnit(unitName, [&](CanonicalFilePathRef sourcePath, CanonicalFilePathRef targetPath, unsigned line)->bool {
-    return receiver(sourcePath.getPath().str().c_str(), targetPath.getPath().str().c_str(), line);
-  });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachIncludeOfUnit(unitName, [&](CanonicalFilePathRef sourcePath, CanonicalFilePathRef targetPath, unsigned line)->bool {
+      return receiver(sourcePath.getPath().str().c_str(), targetPath.getPath().str().c_str(), line);
+    });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 bool
@@ -671,14 +716,18 @@ indexstoredb_index_unit_tests_referenced_by_main_files(
    size_t count,
   _Nonnull indexstoredb_symbol_occurrence_receiver_t receiver
 ) {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  SmallVector<StringRef, 2> mainFilePaths;
-  for (size_t i = 0; i < count; ++i) {
-    mainFilePaths.push_back(cMainFilePaths[i]);
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    SmallVector<StringRef, 2> mainFilePaths;
+    for (size_t i = 0; i < count; ++i) {
+      mainFilePaths.push_back(cMainFilePaths[i]);
+    }
+    return obj->value->foreachUnitTestSymbolReferencedByMainFiles(mainFilePaths, [&](SymbolOccurrenceRef occur) -> bool {
+      return receiver((indexstoredb_symbol_occurrence_t)occur.get());
+    });
+  } catch (const std::exception &) {
+    return false;
   }
-  return obj->value->foreachUnitTestSymbolReferencedByMainFiles(mainFilePaths, [&](SymbolOccurrenceRef occur) -> bool {
-    return receiver((indexstoredb_symbol_occurrence_t)occur.get());
-  });
 }
 
 bool
@@ -686,10 +735,14 @@ indexstoredb_index_unit_tests(
   _Nonnull indexstoredb_index_t index,
   _Nonnull indexstoredb_symbol_occurrence_receiver_t receiver
 ) {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  return obj->value->foreachUnitTestSymbol([&](SymbolOccurrenceRef occur) -> bool {
-    return receiver((indexstoredb_symbol_occurrence_t)occur.get());
-  });
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    return obj->value->foreachUnitTestSymbol([&](SymbolOccurrenceRef occur) -> bool {
+      return receiver((indexstoredb_symbol_occurrence_t)occur.get());
+    });
+  } catch (const std::exception &) {
+    return false;
+  }
 }
 
 INDEXSTOREDB_PUBLIC uint64_t
@@ -697,16 +750,20 @@ indexstoredb_timestamp_of_latest_unit_for_file(
   _Nonnull indexstoredb_index_t index,
   const char *_Nonnull fileName
 ) {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  llvm::Optional<llvm::sys::TimePoint<>> timePoint = obj->value->timestampOfLatestUnitForFile(fileName);
-  if (timePoint) {
-    // Up until C++20 the reference date of time_since_epoch is undefined but according to
-    // https://en.cppreference.com/w/cpp/chrono/system_clock most implementations use Unix Time.
-    // Since C++20, system_clock is defined to measure time since 1/1/1970.
-    // We rely on `time_since_epoch` always returning the nanoseconds since 1/1/1970.
-    return timePoint->time_since_epoch().count();
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    llvm::Optional<llvm::sys::TimePoint<>> timePoint = obj->value->timestampOfLatestUnitForFile(fileName);
+    if (timePoint) {
+      // Up until C++20 the reference date of time_since_epoch is undefined but according to
+      // https://en.cppreference.com/w/cpp/chrono/system_clock most implementations use Unix Time.
+      // Since C++20, system_clock is defined to measure time since 1/1/1970.
+      // We rely on `time_since_epoch` always returning the nanoseconds since 1/1/1970.
+      return timePoint->time_since_epoch().count();
+    }
+    return 0;
+  } catch (const std::exception &) {
+    return 0;
   }
-  return 0;
 }
 
 INDEXSTOREDB_PUBLIC uint64_t
@@ -714,16 +771,20 @@ indexstoredb_timestamp_of_unit_for_output_path(
   _Nonnull indexstoredb_index_t index,
   const char *_Nonnull unitOutputPath
 ) {
-  auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
-  llvm::Optional<llvm::sys::TimePoint<>> timePoint = obj->value->timestampOfUnitForOutputPath(unitOutputPath);
-  if (timePoint) {
-    // Up until C++20 the reference date of time_since_epoch is undefined but according to
-    // https://en.cppreference.com/w/cpp/chrono/system_clock most implementations use Unix Time.
-    // Since C++20, system_clock is defined to measure time since 1/1/1970.
-    // We rely on `time_since_epoch` always returning the nanoseconds since 1/1/1970.
-    return timePoint->time_since_epoch().count();
+  try {
+    auto obj = (Object<std::shared_ptr<IndexSystem>> *)index;
+    llvm::Optional<llvm::sys::TimePoint<>> timePoint = obj->value->timestampOfUnitForOutputPath(unitOutputPath);
+    if (timePoint) {
+      // Up until C++20 the reference date of time_since_epoch is undefined but according to
+      // https://en.cppreference.com/w/cpp/chrono/system_clock most implementations use Unix Time.
+      // Since C++20, system_clock is defined to measure time since 1/1/1970.
+      // We rely on `time_since_epoch` always returning the nanoseconds since 1/1/1970.
+      return timePoint->time_since_epoch().count();
+    }
+    return 0;
+  } catch (const std::exception &) {
+    return 0;
   }
-  return 0;
 }
 
 ObjectBase::~ObjectBase() {}

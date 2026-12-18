@@ -178,10 +178,12 @@ public final class IndexStoreDB {
     return indexstoredb_index_remove_unit_out_file_paths(impl, cPaths, cPaths.count, waitForProcessing)
   }
 
-  /// Invoke `body` with every occurrance of `usr` in one of the specified roles.
+  /// Invoke `body` with every occurrence of `usr` in one of the specified roles.
   ///
   /// Stop iteration if `body` returns `false`.
-  /// - Returns: `false` if iteration was terminated by `body` returning `true` or `true` if iteration finished.
+  /// - Returns: `true` on complete traversal, including an empty result. A receiver
+  ///   stop or a read failure returns `false`. Track receiver stops separately when
+  ///   completeness matters, and discard partial results after a read failure.
   @discardableResult
   public func forEachSymbolOccurrence(byUSR usr: String, roles: SymbolRole, _ body: (SymbolOccurrence) -> Bool) -> Bool {
     return withoutActuallyEscaping(body) { body in
@@ -201,6 +203,8 @@ public final class IndexStoreDB {
     return result
   }
 
+  /// Returns true on complete traversal. A receiver stop or read failure returns false.
+  /// Track receiver stops separately to distinguish them from read failures.
   @discardableResult
   public func forEachRelatedSymbolOccurrence(byUSR usr: String, roles: SymbolRole, _ body: (SymbolOccurrence) -> Bool) -> Bool {
     return withoutActuallyEscaping(body) { body in
@@ -220,7 +224,10 @@ public final class IndexStoreDB {
     return result
   }
 
+  /// Traverses canonical occurrences with the exact UTF-8 name. Returns true on
+  /// complete traversal. A receiver stop, invalid name, or read failure returns false.
   @discardableResult public func forEachCanonicalSymbolOccurrence(byName: String, body: (SymbolOccurrence) -> Bool) -> Bool {
+    guard !byName.utf8.contains(0) else { return false }
     return withoutActuallyEscaping(body) { body in
       return indexstoredb_index_canonical_symbol_occurences_by_name(impl, byName) { occur in
         return body(SymbolOccurrence(occur))

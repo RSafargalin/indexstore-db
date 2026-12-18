@@ -321,13 +321,15 @@ bool SymbolIndexImpl::foreachCanonicalSymbolImpl(bool workspaceOnly,
       for (IDCode usrCode : usrCodes) {
         // Pairs of (IDCode, isCanon), canonicals go at the front.
         std::deque<std::pair<IDCode, bool>> providerCodes;
-        reader.lookupProvidersForUSR(usrCode, DeclOrCanon, None, [&](IDCode providerCode, SymbolRoleSet roles, SymbolRoleSet relatedRoles) -> bool {
+        bool complete = reader.lookupProvidersForUSR(usrCode, DeclOrCanon, None, [&](IDCode providerCode, SymbolRoleSet roles, SymbolRoleSet relatedRoles) -> bool {
           if (roles.contains(SymbolRole::Canonical))
             providerCodes.push_front({providerCode, true});
           else
             providerCodes.push_back({providerCode, false});
           return true;
         });
+        if (!complete)
+          return false;
 
         auto getProvInfo = [&](IDCode provCode) -> PerProviderInfo & {
           auto &provInfo = InfoByProvider[provCode];
@@ -384,8 +386,7 @@ bool SymbolIndexImpl::foreachCanonicalSymbolOccurrenceImpl(bool workspaceOnly,
       USRs.push_back(Entry.first);
     }
 
-    bool ReceiverStopped = false;
-    Prov->foreachSymbolOccurrenceByUSR(USRs, DeclOrCanon, [&](SymbolOccurrenceRef Occur)->bool{
+    bool Finished = Prov->foreachSymbolOccurrenceByUSR(USRs, DeclOrCanon, [&](SymbolOccurrenceRef Occur)->bool{
       IDCode OccurUSRCode = makeIDCodeFromString(Occur->getSymbol()->getUSR());
       auto It = std::find_if(USRsInfo.begin(), USRsInfo.end(), [&](const std::pair<IDCode, bool> &Info)->bool {
         return Info.first == OccurUSRCode;
@@ -396,17 +397,13 @@ bool SymbolIndexImpl::foreachCanonicalSymbolOccurrenceImpl(bool workspaceOnly,
       bool HasCanonical = It->second;
       SymbolRoleSet OccurRoles = Occur->getRoles();
       if (!HasCanonical || OccurRoles.containsAny(SymbolRole::Canonical)) {
-        bool Continue = Receiver(std::move(Occur));
-        if (!Continue) {
-          ReceiverStopped = true;
-          return false;
-        }
+        return Receiver(std::move(Occur));
       }
       return true;
     });
     ++NumProviderForeachSymbolOccurrenceByUSR;
 
-    return !ReceiverStopped;
+    return Finished;
   });
 }
 
@@ -429,7 +426,11 @@ bool SymbolIndexImpl::foreachCanonicalSymbolOccurrenceByName(StringRef name,
                                               [=](ReadTransaction &reader,
                                                  function_ref<bool (ArrayRef<IDCode>)> usrConsumer) -> bool {
     return reader.foreachUSRBySymbolName(name, usrConsumer);
-  }, receiver);
+  }, [&](SymbolOccurrenceRef occurrence) {
+    if (occurrence->getSymbol()->getName() != name)
+      return true;
+    return receiver(std::move(occurrence));
+  });
 }
 
 bool SymbolIndexImpl::foreachSymbolName(function_ref<bool(StringRef name)> receiver) {

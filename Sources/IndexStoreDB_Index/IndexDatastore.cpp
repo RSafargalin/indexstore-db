@@ -13,6 +13,7 @@
 #include "IndexDatastore.h"
 #include "IndexStoreDB_LLVMSupport/llvm_ADT_None.h"
 #include "StoreSymbolRecord.h"
+#include <exception>
 #include <IndexStoreDB_Core/Symbol.h>
 #include <IndexStoreDB_Index/FilePathIndex.h>
 #include <IndexStoreDB_Index/SymbolIndex.h>
@@ -420,22 +421,26 @@ void StoreUnitRepo::onFilesChange(std::vector<UnitEventInfo> evts,
   };
 
   for (const auto &evt : evts) {
-    guardForMapFullError([&]{
-      switch (evt.kind) {
-      case IndexStore::UnitEvent::Kind::Added:
-      case IndexStore::UnitEvent::Kind::Modified:
-        if (!shouldIgnore(evt)) {
-          registerUnit(evt.name, evt.isInitialScan, processSession);
+    try {
+      guardForMapFullError([&]{
+        switch (evt.kind) {
+        case IndexStore::UnitEvent::Kind::Added:
+        case IndexStore::UnitEvent::Kind::Modified:
+          if (!shouldIgnore(evt)) {
+            registerUnit(evt.name, evt.isInitialScan, processSession);
+          }
+          break;
+        case IndexStore::UnitEvent::Kind::Removed:
+          removeUnit(evt.name);
+          break;
+        case IndexStore::UnitEvent::Kind::DirectoryDeleted:
+          DirectoryDeleted();
+          break;
         }
-        break;
-      case IndexStore::UnitEvent::Kind::Removed:
-        removeUnit(evt.name);
-        break;
-      case IndexStore::UnitEvent::Kind::DirectoryDeleted:
-        DirectoryDeleted();
-        break;
-      }
-    });
+      });
+    } catch (const std::exception &error) {
+      LOG_WARN_FUNC("unit import failed: " << error.what());
+    }
 
     ReportCompleted(1);
   }
@@ -767,11 +772,15 @@ void StoreUnitRepo::pollForUnitChangesAndWait(bool isInitialScan) {
 
     std::swap(knownUnits, pollUnitsState.knownUnits);
 
-    IdxStore->foreachUnit(/*sort=*/false, [&](StringRef unitName) {
+    bool complete = IdxStore->foreachUnit(/*sort=*/false, [&](StringRef unitName) {
       std::string error;
       auto optModTime = IdxStore->getUnitModificationTime(unitName, error);
       if (!optModTime) {
         LOG_WARN_FUNC("error getting mod time for unit '" << unitName << "':" << error);
+        // A present but unreadable unit must not prevent other units from importing.
+        auto known = knownUnits.find(unitName);
+        if (known != knownUnits.end())
+          foundUnits[unitName] = known->getValue();
         return true;
       }
 
@@ -789,8 +798,13 @@ void StoreUnitRepo::pollForUnitChangesAndWait(bool isInitialScan) {
     });
 
     for (const auto &known : knownUnits) {
-      if (foundUnits.count(known.getKey()) == 0) {
+      if (foundUnits.count(known.getKey()) != 0)
+        continue;
+      if (complete) {
         events.push_back({IndexStore::UnitEvent::Kind::Removed, known.getKey().str(), /*isInitialScan=*/false});
+      } else {
+        // An incomplete enumeration cannot establish that an unseen unit was removed.
+        foundUnits[known.getKey()] = known.getValue();
       }
     }
 

@@ -223,12 +223,13 @@ public:
     auto Sym = convertSymbol(RecSym.getSymbol());
     SymbolRoleSet OccurRoles = convertFromIndexStoreRoles(RecSym.getRoles(), Sym->getSymbolInfo());
     SmallVector<SymbolRelation, 4> Relations;
-    RecSym.foreachRelation([&](IndexSymbolRelation Rel) -> bool {
+    if (!RecSym.foreachRelation([&](IndexSymbolRelation Rel) -> bool {
       SymbolRoleSet Roles = convertFromIndexStoreRoles(Rel.getRoles(), /*isCanonical=*/false);
       SymbolRef RelSym = convertSymbol(Rel.getSymbol());
       Relations.emplace_back(Roles, std::move(RelSym));
       return true;
-    });
+    }))
+      return false;
     for (auto &FileRef : FileAndTargetRefs) {
       auto LineCol = RecSym.getLineCol();
       SymbolLocation SymLoc(FileRef.Path, LineCol.first, LineCol.second);
@@ -303,7 +304,7 @@ bool StoreSymbolRecord::foreachSymbolOccurrence(function_ref<bool(SymbolOccurren
   return !Err && Finished;
 }
 
-static void searchDeclsByUSR(IndexRecordReader &Reader,
+static bool searchDeclsByUSR(IndexRecordReader &Reader,
                              ArrayRef<db::IDCode> USRs,
            SmallVectorImpl<IndexRecordSymbol> &FoundDecls) {
 
@@ -323,7 +324,7 @@ static void searchDeclsByUSR(IndexRecordReader &Reader,
     FoundDecls.push_back(sym);
   };
 
-  Reader.searchSymbols(filter, receiver);
+  return Reader.searchSymbols(filter, receiver);
 }
 
 namespace {
@@ -354,7 +355,10 @@ bool StoreSymbolRecord::foreachSymbolOccurrenceByUSR(ArrayRef<db::IDCode> USRs,
   bool Finished = true;
   bool Err = doForData([&](IndexRecordReader &Reader) {
     SmallVector<IndexRecordSymbol, 8> FoundDecls;
-    searchDeclsByUSR(Reader, USRs, FoundDecls);
+    if (!searchDeclsByUSR(Reader, USRs, FoundDecls)) {
+      Finished = false;
+      return;
+    }
     if (FoundDecls.empty())
       return;
 
@@ -377,7 +381,10 @@ bool StoreSymbolRecord::foreachRelatedSymbolOccurrenceByUSR(ArrayRef<db::IDCode>
   bool Finished = true;
   bool Err = doForData([&](IndexRecordReader &Reader) {
     SmallVector<IndexRecordSymbol, 8> FoundDecls;
-    searchDeclsByUSR(Reader, USRs, FoundDecls);
+    if (!searchDeclsByUSR(Reader, USRs, FoundDecls)) {
+      Finished = false;
+      return;
+    }
     if (FoundDecls.empty())
       return;
 
@@ -402,7 +409,10 @@ bool StoreSymbolRecord::foreachUnitTestSymbolOccurrence(function_ref<bool(Symbol
     auto receiver = [&](IndexRecordSymbol sym) {
       FoundDecls.push_back(sym);
     };
-    Reader.searchSymbols(filter, receiver);
+    if (!Reader.searchSymbols(filter, receiver)) {
+      Finished = false;
+      return;
+    }
     if (FoundDecls.empty())
       return;
 

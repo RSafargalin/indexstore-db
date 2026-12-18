@@ -361,9 +361,13 @@ public:
     indexstore_error_t c_err = nullptr;
     bool err = api().store_get_unit_modification_time(obj, buf.c_str(),
       &seconds, &nanoseconds, &c_err);
-    if (err && c_err) {
-      error = api().error_get_description(c_err);
-      api().error_dispose(c_err);
+    if (err) {
+      if (c_err) {
+        error = api().error_get_description(c_err);
+        api().error_dispose(c_err);
+      } else {
+        error = "unable to read unit modification time";
+      }
       return llvm::None;
     }
     timespec ts;
